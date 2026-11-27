@@ -1,0 +1,81 @@
+{
+  "name": "@banou/watch-together",
+  "version": "0.0.1",
+  "description": "Watch Together core, leader handoff, playback sync, and osra RPC over FKN rooms.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./build/index.js",
+  "types": "./build/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./build/index.d.ts",
+      "import": "./build/index.js"
+    },
+    "./invite": {
+      "types": "./build/invite.d.ts",
+      "import": "./build/invite.js"
+    },
+    "./clock": {
+      "types": "./build/clock.d.ts",
+      "import": "./build/clock.js"
+    },
+    "./playback": {
+      "types": "./build/playback.d.ts",
+      "import": "./build/playback.js"
+    },
+    "./chat": {
+      "types": "./build/chat.d.ts",
+      "import": "./build/chat.js"
+    }
+  },
+  "files": [
+    "build",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "vp build && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "lint": "vp check --no-fmt",
+    "test": "vp test run"
+  },
+  "dependencies": {
+    "osra": "^0.6.16"
+  },
+  "peerDependencies": {
+    "@fkn/lib": ">=0.9.82"
+  },
+  "peerDependenciesMeta": {
+    "@fkn/lib": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@fkn/lib": "^0.9.88",
+    "@types/node": "^25.9.5",
+    "typescript": "^7.0.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@0.3.3",
+    "vite-plus": "0.3.3",
+    "vitest": "4.1.11"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@0.3.3",
+    "vitest": "4.1.11"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/banou26/watch-together.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "fkn",
+    "rooms",
+    "watch-together",
+    "osra",
+    "rpc"
+  ]
+}
