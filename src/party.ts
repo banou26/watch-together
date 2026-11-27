@@ -26,7 +26,11 @@ export type CreatePartyOptions = {
   social?: SocialPresenceApi
   /** what the owner leaving does: `'fallback'`, the default, keeps the party under another leader; `'end'` ends it for everyone */
   onOwnerLeave?: 'fallback' | 'end'
-  /** how often the owner and the leader say who leads, for a member that reloaded unnoticed; 10,000 by default */
+  /**
+   * How often the owner and the leader say who leads, for a member that reloaded unnoticed; 10,000 by default.
+   * An owner that reloaded listens for one interval and a quarter (2,000 more at most) before it speaks again,
+   * so every member of a party uses the same value.
+   */
   leaderSyncIntervalMs?: number
   /**
    * How a follower times the leader's clock: `samples` round trips (5), `spacingMs` apart (400), redone every
@@ -103,6 +107,8 @@ type Session = {
   lastSeq: number
   /** whether this member's leader is known rather than assumed; an assumed one never speaks for the party */
   established: boolean
+  /** whether an owner still finding out who leads has taken a leader's word for it yet */
+  ownerSynced: boolean
   /** events held until the roster is in, then handled in order */
   queue?: RoomEventLike[]
   off?: () => void
@@ -363,16 +369,22 @@ export const createParty = (options: CreatePartyOptions): Party => {
     setLeader(current, to, seq, reason)
   }
 
-  const onLeaderSync = (current: Session, from: string, leaderId: string, sinceSeq: number) => {
+  const onLeaderSync = (current: Session, from: string, leaderId: string, sinceSeq: number, seq: number) => {
     const { room, members } = current
+    // a sync tells of a lead taken earlier in the room's order, never at or past its own seq
+    if (sinceSeq >= seq) return
     // The owner speaks for the party while it is here, any member once it is gone. An owner that came back
-    // or reloaded knows nothing, and nobody else may correct it, so it takes the word of the leader itself.
+    // or reloaded knows nothing, and nobody else may correct it, so until its window closes it takes the word
+    // of whoever says it leads, the latest lead winning: a leader that just handed over may still name itself.
+    const discovering = room.self.id === room.owner && !current.established
     const authoritative = from === room.owner
       || !members.has(room.owner) && members.has(from)
-      || room.self.id === room.owner && !current.established && from === leaderId && members.has(from)
+      || discovering && from === leaderId && members.has(from)
     if (!authoritative || !members.has(leaderId)) return
-    if (sinceSeq < current.leaderSeq || sinceSeq === current.leaderSeq && current.established) return
-    current.established = true
+    const told = discovering ? current.ownerSynced : current.established
+    if (sinceSeq < current.leaderSeq || sinceSeq === current.leaderSeq && told) return
+    if (discovering) current.ownerSynced = true
+    else current.established = true
     setLeader(current, leaderId, sinceSeq, 'sync')
   }
 
@@ -387,7 +399,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
         if (!replayed) onLeaderFrame(current, from, message.to, seq)
         return
       case 'leader.sync':
-        if (!replayed && !self) onLeaderSync(current, from, message.leaderId, message.sinceSeq)
+        if (!replayed && !self) onLeaderSync(current, from, message.leaderId, message.sinceSeq, seq)
         return
       case 'ping':
         if (!replayed && !self && current.leaderId === selfId) say({ wt: 1, t: 'pong', n: message.n, at: message.at, leader: now() })
@@ -510,6 +522,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
       leaderSeq: 0,
       lastSeq: 0,
       established: false,
+      ownerSynced: false,
       queue: [],
       names: new Map(),
       timers: new Set(),
@@ -556,6 +569,15 @@ export const createParty = (options: CreatePartyOptions): Party => {
     if (session !== current) return
 
     restartClock(current)
+    // The leader's own beat falls inside one interval, so past that and some slack nobody else leads. The
+    // window has an end because an owner that stayed unsure would take any member's claim, however late.
+    if (!current.established && room.self.id === room.owner) {
+      later(current, () => {
+        if (current.established || room.self.id !== room.owner) return
+        current.established = true
+        sayLeader(current)
+      }, leaderSyncIntervalMs + Math.min(2_000, Math.ceil(leaderSyncIntervalMs / 4)))
+    }
     const beat = (run: () => void, ms: number) => {
       const timer = setInterval(() => { if (session === current) run() }, ms)
       current.timers.add(timer)

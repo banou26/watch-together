@@ -3,6 +3,7 @@
 // joined late or reloaded unnoticed is told.
 import type * as fknRooms from '@fkn/lib/rooms'
 import type { LeaderChange, Party, RoomLike, RoomsApi, RoomsLoader } from '../src'
+import type { FakeRoomHub } from './helpers/fake-room'
 
 import { afterEach, beforeEach, describe, expect, expectTypeOf, test, vi } from 'vite-plus/test'
 
@@ -285,14 +286,15 @@ describe('a member that was not there for a handoff', () => {
     const rogue = await hub.rooms('d').join(hub.invite)
     await settle()
 
-    await rogue.send(frame({ t: 'leader.sync', leaderId: 'd', sinceSeq: 9_999 }))
-    await rogue.send(frame({ t: 'leader.sync', leaderId: 'c', sinceSeq: 9_999 }))
+    const sinceSeq = hub.wire.at(-1)!.seq
+    await rogue.send(frame({ t: 'leader.sync', leaderId: 'd', sinceSeq }))
+    await rogue.send(frame({ t: 'leader.sync', leaderId: 'c', sinceSeq }))
     await settle()
     expect(leaders(parties)).toEqual(['a', 'a', 'a'])
 
     // the same words from the owner are believed
     const owner = hub.simulateSilentReload('a')
-    await owner.send(frame({ t: 'leader.sync', leaderId: 'c', sinceSeq: 9_999 }))
+    await owner.send(frame({ t: 'leader.sync', leaderId: 'c', sinceSeq }))
     await settle()
     expect(leaders(parties.slice(1))).toEqual(['c', 'c'])
   })
@@ -324,41 +326,154 @@ describe('a member that was not there for a handoff', () => {
     expect([reloaded.leaderId(), a.leaderId(), b.leaderId()]).toEqual(['b', 'b', 'b'])
   })
 
-  test('an owner that reloads unnoticed says nothing for the party until the leader has told it', async () => {
-    const hub = createFakeRoomHub()
-    const [a, b, c] = await partyOf(hub, ['a', 'b', 'c'], { leaderSyncIntervalMs: 10_000 }) as [Party, Party, Party]
-    await a.transferLeader('b')
-    await settle()
-    const before = framesOf(hub, 'leader.sync', 'a').length
-
-    // its own beat comes round three times before the leader's first
-    const reloaded = member(hub, 'a', { leaderSyncIntervalMs: 3_000 })
-    await reloaded.join(hub.invite)
-    await settle()
-    expect(reloaded.getState()).toMatchObject({ isOwner: true, leader: 'a' })
-
-    await vi.advanceTimersByTimeAsync(9_500)
-    expect(reloaded.leaderId()).toBe('a')
-    // it assumes it leads and says so to nobody: spoken, the assumption would reach a joiner as the owner's word
-    expect(framesOf(hub, 'leader.sync', 'a')).toHaveLength(before)
-
-    await vi.advanceTimersByTimeAsync(500)
-    expect([reloaded.leaderId(), b.leaderId(), c.leaderId()]).toEqual(['b', 'b', 'b'])
-    await vi.advanceTimersByTimeAsync(3_000)
-    const said = framesOf(hub, 'leader.sync', 'a').slice(before).map(entry => entry.frame?.leaderId)
-    expect(said.length).toBeGreaterThan(0)
-    expect(said.every(leaderId => leaderId === 'b')).toBe(true)
-    expect([reloaded.leaderId(), b.leaderId(), c.leaderId()]).toEqual(['b', 'b', 'b'])
-  })
-
   test('an owner that knows who leads does not take a member\'s word for another', async () => {
     const hub = createFakeRoomHub()
     const parties = await partyOf(hub, ['a', 'b'])
     const rogue = await hub.rooms('d').join(hub.invite)
     await settle()
-    await rogue.send(frame({ t: 'leader.sync', leaderId: 'd', sinceSeq: 9_999 }))
+    await rogue.send(frame({ t: 'leader.sync', leaderId: 'd', sinceSeq: hub.wire.at(-1)!.seq }))
     await settle()
     expect(leaders(parties)).toEqual(['a', 'a'])
+  })
+})
+
+// The beat is 10 s and every timer here starts at 0, so the owner reloads 4 s in: the leader's next beat is 6 s
+// after the reload, and the owner's window closes 12 s after it.
+describe('an owner that reloads unnoticed', () => {
+  const reloadOwner = async (hub: FakeRoomHub) => {
+    await vi.advanceTimersByTimeAsync(4_000)
+    const reloaded = member(hub, 'a')
+    await reloaded.join(hub.invite)
+    await settle()
+    return reloaded
+  }
+
+  test('says nothing for the party until its window closes, then what the leader told it', async () => {
+    const hub = createFakeRoomHub()
+    const [a, b, c] = await partyOf(hub, ['a', 'b', 'c']) as [Party, Party, Party]
+    await a.transferLeader('b')
+    await settle()
+    const handoff = framesOf(hub, 'leader').at(-1)!.seq
+    const reloaded = await reloadOwner(hub)
+    const before = framesOf(hub, 'leader.sync', 'a').length
+    expect(reloaded.getState()).toMatchObject({ isOwner: true, leader: 'a' })
+
+    await vi.advanceTimersByTimeAsync(5_900)
+    expect(reloaded.leaderId()).toBe('a')
+    await vi.advanceTimersByTimeAsync(100)
+    expect([reloaded.leaderId(), b.leaderId(), c.leaderId()]).toEqual(['b', 'b', 'b'])
+
+    // its own beat comes round inside the window: spoken early, an assumption would reach a joiner as the owner's word
+    await vi.advanceTimersByTimeAsync(5_900)
+    expect(framesOf(hub, 'leader.sync', 'a')).toHaveLength(before)
+    await vi.advanceTimersByTimeAsync(100)
+    expect(framesOf(hub, 'leader.sync', 'a').slice(before).map(entry => entry.frame)).toEqual([
+      { wt: 1, t: 'leader.sync', leaderId: 'b', sinceSeq: handoff },
+    ])
+    expect(leaderSeqs([reloaded, b, c])).toEqual([handoff, handoff, handoff])
+  })
+
+  test('a sync dated at or past its own seq is made up, and nobody takes it', async () => {
+    const hub = createFakeRoomHub()
+    const [a, b, c] = await partyOf(hub, ['a', 'b', 'c']) as [Party, Party, Party]
+    await a.transferLeader('b')
+    await settle()
+    const handoff = framesOf(hub, 'leader').at(-1)!.seq
+    const rogue = await hub.rooms('d').join(hub.invite)
+    await settle()
+    const reloaded = await reloadOwner(hub)
+
+    // the first is dated at the very seq the room gives it
+    await rogue.send(frame({ t: 'leader.sync', leaderId: 'd', sinceSeq: hub.wire.at(-1)!.seq + 1 }))
+    await rogue.send(frame({ t: 'leader.sync', leaderId: 'd', sinceSeq: 9_999 }))
+    await settle()
+    expect(reloaded.leaderId()).toBe('a')
+
+    await vi.advanceTimersByTimeAsync(13_000)
+    expect(leaders([reloaded, b, c])).toEqual(['b', 'b', 'b'])
+    expect(leaderSeqs([reloaded, b, c])).toEqual([handoff, handoff, handoff])
+  })
+
+  test('with no leader heard through its window it leads, and takes no later claim', async () => {
+    const hub = createFakeRoomHub()
+    const [, b] = await partyOf(hub, ['a', 'b']) as [Party, Party]
+    const reloaded = await reloadOwner(hub)
+    const before = framesOf(hub, 'leader.sync', 'a').length
+
+    await vi.advanceTimersByTimeAsync(600_000)
+    expect(framesOf(hub, 'leader.sync', 'a').length).toBeGreaterThan(before)
+    const seqs = leaderSeqs([reloaded, b])
+
+    const claimant = hub.simulateSilentReload('b')
+    await claimant.send(frame({ t: 'leader.sync', leaderId: 'b', sinceSeq: 1 }))
+    await claimant.send(frame({ t: 'leader.sync', leaderId: 'b', sinceSeq: hub.wire.at(-1)!.seq }))
+    await settle()
+    expect(reloaded.getState()).toMatchObject({ leader: 'a', isLeader: true })
+    expect(leaderSeqs([reloaded, b])).toEqual(seqs)
+  })
+
+  test('a leader that handed over and still names itself does not hold it: the newer lead wins', async () => {
+    const hub = createFakeRoomHub()
+    const a = member(hub, 'a')
+    await a.create()
+    const b = await hub.rooms('b').join(hub.invite)
+    const c = member(hub, 'c')
+    await c.join(hub.invite)
+    await settle()
+    await a.transferLeader('b')
+    await settle()
+    const first = framesOf(hub, 'leader').at(-1)!.seq
+    const reloaded = await reloadOwner(hub)
+
+    // the owner assumes itself, so the handoff comes from nobody it knows and it drops it
+    await b.send(frame({ t: 'leader', to: 'c' }))
+    await b.send(frame({ t: 'leader.sync', leaderId: 'b', sinceSeq: first }))
+    await settle()
+    const second = framesOf(hub, 'leader').at(-1)!.seq
+    expect(leaders([reloaded, c])).toEqual(['b', 'c'])
+
+    await vi.advanceTimersByTimeAsync(13_000)
+    expect(leaders([reloaded, c])).toEqual(['c', 'c'])
+    expect(leaderSeqs([reloaded, c])).toEqual([second, second])
+    expect(framesOf(hub, 'leader.sync', 'a').at(-1)!.frame).toMatchObject({ leaderId: 'c', sinceSeq: second })
+  })
+
+  test('a lead as old as the room is taken once, from the first to claim it', async () => {
+    const hub = createFakeRoomHub()
+    const [a] = await partyOf(hub, ['a', 'b']) as [Party, Party]
+    const claimant = await hub.rooms('c').join(hub.invite)
+    hub.setOwner('b')
+    hub.emit({ type: 'claim' })
+    await settle()
+    expect(a.getState()).toMatchObject({ owner: 'b', leader: 'a', leaderSeq: 0 })
+    await vi.advanceTimersByTimeAsync(4_000)
+    const reloaded = member(hub, 'b')
+    await reloaded.join(hub.invite)
+    await settle()
+    expect(reloaded.getState()).toMatchObject({ isOwner: true, leader: 'b' })
+
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(reloaded.getState()).toMatchObject({ leader: 'a', leaderSeq: 0 })
+    await claimant.send(frame({ t: 'leader.sync', leaderId: 'c', sinceSeq: 0 }))
+    await settle()
+    expect(reloaded.leaderId()).toBe('a')
+  })
+
+  test('taking the lead itself closes its window', async () => {
+    const hub = createFakeRoomHub()
+    const a = member(hub, 'a')
+    await a.create()
+    const b = await hub.rooms('b').join(hub.invite)
+    await settle()
+    await a.transferLeader('b')
+    await settle()
+    const reloaded = await reloadOwner(hub)
+
+    await reloaded.reclaimLeader()
+    await settle()
+    await b.send(frame({ t: 'leader.sync', leaderId: 'b', sinceSeq: hub.wire.at(-1)!.seq }))
+    await settle()
+    expect(reloaded.getState()).toMatchObject({ leader: 'a', isLeader: true })
   })
 })
 

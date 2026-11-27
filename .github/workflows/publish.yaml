@@ -129,9 +129,11 @@ jobs:
             const runtimeLibImport = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']@fkn\/lib(?:\/|["'])/
             for (const file of files) {
               assert.ok(!file.startsWith("src/") && !file.startsWith("tests/") && !file.startsWith("scripts/"), `unexpected source file in tarball: ${file}`)
-              if (file.endsWith(".js")) {
+              if (file.endsWith(".js") || file.endsWith(".d.ts")) {
                 const contents = readFileSync(file, "utf8")
-                assert.ok(!runtimeLibImport.test(contents), `unexpected @fkn/lib runtime import in ${file}`)
+                // a declaration's doc comments may show the import as an example; only its code counts
+                const code = file.endsWith(".d.ts") ? contents.replace(/\/\*[\s\S]*?\*\//g, "") : contents
+                assert.ok(!runtimeLibImport.test(code), `unexpected @fkn/lib import in ${file}`)
               }
             }
 
