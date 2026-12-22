@@ -465,6 +465,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
         current.owner = owner
         if (owner === room.self.id) listen(current)
         else expect(current, owner)
+        entrust(current)
       }
       keep(current)
       syncState()

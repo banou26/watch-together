@@ -422,6 +422,25 @@ describe('everyone was away, and a guest is back first', () => {
     expect(parties[2]!.getState()).toEqual({ status: 'ended', reason: 'removed' })
   })
 
+  // that one learns whose party it is only once the host is back
+  test.for([true, false])('the host can do so too when a friend who knew nothing opened the room again, told of the new owner: %s', async (tellsOwner) => {
+    const hub = createFakeRoomHub({ tellsOwner })
+    const host = member(hub, 'host', ending)
+    await host.create()
+    hub.drop('host', { asleep: true })
+    await seconds(40)
+    await member(hub, 'friend', ending).join(hub.invite)
+    await seconds(5)
+    hub.redial('host')
+    await seconds(5)
+    const late = member(hub, 'late', ending)
+    await late.join(hub.invite)
+    await settle()
+    await host.kick('late')
+    await settle()
+    expect(late.getState()).toEqual({ status: 'ended', reason: 'removed' })
+  })
+
   test('the host reloads after that, and still is the host', async () => {
     const hub = createFakeRoomHub()
     const parties = await partyOf(hub, ['host', 'a'], ending)
