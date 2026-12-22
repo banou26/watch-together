@@ -152,21 +152,25 @@ describe('everyone was away, and a guest is back first', () => {
   })
 
   // phones drop a page that was in the background for long, and load it anew: it runs no more code, but its storage stays
-  test.for([['a'], ['host'], ['a', 'host']])('it is still the party of the host when the pages of %s were loaded anew', async (reloaded) => {
+  test.for([
+    [['host', 'a'], ['a']],
+    [['host', 'a', 'b'], ['a']],
+    [['host', 'a', 'b'], ['host']],
+    [['host', 'a', 'b'], ['a', 'host']],
+  ])('it is still the party of the host of %s when the pages of %s were loaded anew', async ([ids, reloaded]) => {
     const hub = createFakeRoomHub()
-    const ids = ['host', 'a', 'b']
-    const storages = ids.map(() => memoryStorage())
-    const parties = ids.map((id, index) => member(hub, id, { ...ending, storage: storages[index]! }))
+    const storages = ids!.map(() => memoryStorage())
+    const parties = ids!.map((id, index) => member(hub, id, { ...ending, storage: storages[index]! }))
     await parties[0]!.create()
-    await parties[1]!.join(hub.invite)
-    await parties[2]!.join(hub.invite)
+    for (const guest of parties.slice(1)) await guest.join(hub.invite)
     await seconds(20)
     const kept = storages.map(({ values }) => memoryStorage(Object.fromEntries(values)))
-    for (const id of ids) hub.drop(id, { asleep: true })
+    for (const id of ids!) hub.drop(id, { asleep: true })
     await seconds(60)
-    for (const index of [1, 2, 0]) {
-      const id = ids[index]!
-      if (reloaded.includes(id)) {
+    // the host is the last one back
+    for (const index of [...ids!.keys()].slice(1).concat(0)) {
+      const id = ids![index]!
+      if (reloaded!.includes(id)) {
         parties[index] = member(hub, id, { ...ending, storage: kept[index]! })
         await parties[index]!.resume()
       } else hub.redial(id)
@@ -174,8 +178,148 @@ describe('everyone was away, and a guest is back first', () => {
     }
     await seconds(20)
     expect(hub.owner()).toBe('a')
-    expect(owners(parties)).toEqual(['host', 'host', 'host'])
-    expect(leaders(parties)).toEqual(['host', 'host', 'host'])
+    expect(owners(parties)).toEqual(ids!.map(() => 'host'))
+    expect(leaders(parties)).toEqual(ids!.map(() => 'host'))
+  })
+
+  // without a storage the new page takes the guest for the host, and the guest has asked it for the time since it was back
+  test.for([true, false])('a host whose new page knows nothing gets its party and its lead back, told of the new owner: %s', async (tellsOwner) => {
+    for (const delay of [0, 200, 1_000, 2_500, 5_000]) {
+      const hub = createFakeRoomHub({ tellsOwner, latencyMs: 30 })
+      const [first, guest] = [member(hub, 'host', ending), member(hub, 'guest', ending)]
+      await first.create()
+      await guest.join(hub.invite)
+      await seconds(20)
+      for (const id of ['host', 'guest']) hub.drop(id, { asleep: true })
+      await seconds(60)
+      hub.redial('guest')
+      await vi.advanceTimersByTimeAsync(delay)
+      const host = member(hub, 'host', ending)
+      void host.join(hub.invite)
+      await seconds(30)
+      expect({ delay, owners: owners([host, guest]), leaders: leaders([host, guest]) }).toEqual({ delay, owners: ['host', 'host'], leaders: ['host', 'host'] })
+    }
+  })
+
+  // the usual start on a phone: the host goes to a messenger to send the link, and its page sleeps until the friend is there
+  test.for([true, false])('a host who was alone gets its party back from the friend who opened the link meanwhile, told of the new owner: %s', async (tellsOwner) => {
+    for (const alone of [0, 1, 5, 11, 13, 30, 60]) {
+      const hub = createFakeRoomHub({ tellsOwner })
+      const [host, friend] = [member(hub, 'host', ending), member(hub, 'friend', ending)]
+      await host.create()
+      await seconds(5)
+      hub.drop('host', { asleep: true })
+      await seconds(40)
+      await friend.join(hub.invite)
+      await seconds(alone)
+      hub.redial('host')
+      await seconds(1)
+      expect({ alone, owners: owners([host, friend]), leaders: leaders([host, friend]) }).toEqual({ alone, owners: ['host', 'host'], leaders: ['host', 'host'] })
+      await seconds(60)
+      expect({ alone, owners: owners([host, friend]), leaders: leaders([host, friend]) }).toEqual({ alone, owners: ['host', 'host'], leaders: ['host', 'host'] })
+    }
+  })
+
+  test.for([true, false])('a party stays its host\'s when the first one back knows nothing of it, told of the new owner: %s', async (tellsOwner) => {
+    // when the host spoke last decides who speaks first
+    for (const phase of [0, 3, 6, 9]) {
+      const hub = createFakeRoomHub({ tellsOwner })
+      const [host, guest] = await partyOf(hub, ['host', 'guest'], ending) as [Party, Party]
+      expect(guest.ownerId()).toBe('host')
+      await seconds(20 + phase)
+      for (const id of ['host', 'guest']) hub.drop(id, { asleep: true })
+      await seconds(60)
+      const anew = member(hub, 'guest', ending)
+      await anew.join(hub.invite)
+      await seconds(20)
+      hub.redial('host')
+      await seconds(1)
+      expect({ phase, owners: owners([host, anew]), leaders: leaders([host, anew]) }).toEqual({ phase, owners: ['host', 'host'], leaders: ['host', 'host'] })
+      await seconds(30)
+      expect({ phase, owners: owners([host, anew]), leaders: leaders([host, anew]) }).toEqual({ phase, owners: ['host', 'host'], leaders: ['host', 'host'] })
+    }
+  })
+
+  test.for([false, true])('whoever opened the room again and knows nothing hears whose party it is from any guest who does, on a new page: %s', async (anew) => {
+    const hub = createFakeRoomHub()
+    const storage = memoryStorage()
+    let guest = member(hub, 'guest', { ...ending, storage })
+    await member(hub, 'host', ending).create()
+    await guest.join(hub.invite)
+    await seconds(20)
+    const kept = memoryStorage(Object.fromEntries(storage.values))
+    for (const id of hub.memberIds()) hub.drop(id, { asleep: true })
+    await seconds(60)
+    const friend = member(hub, 'friend', ending)
+    await friend.join(hub.invite)
+    await seconds(15)
+    expect(friend.isOwner()).toBe(true)
+    if (anew) {
+      guest = member(hub, 'guest', { ...ending, storage: kept })
+      await guest.resume()
+    } else hub.redial('guest')
+    await seconds(anew ? 15 : 1)
+    expect(owners([guest, friend])).toEqual(['host', 'host'])
+    // and leaves with the guest when the host stays away
+    await seconds(35)
+    expect([guest, friend].map(party => party.getState())).toEqual(Array(2).fill({ status: 'ended', reason: 'owner-left' }))
+  })
+
+  test('friends who came while the host was away are not sure of the one who was there first', async () => {
+    const hub = createFakeRoomHub()
+    const [host, first, second] = [member(hub, 'host'), member(hub, 'first'), member(hub, 'second')]
+    await host.create()
+    hub.drop('host', { asleep: true })
+    await seconds(40)
+    await first.join(hub.invite)
+    await seconds(15)
+    await second.join(hub.invite)
+    await seconds(15)
+    await first.leave()
+    await seconds(10)
+    hub.redial('host')
+    await seconds(1)
+    expect(owners([host, second])).toEqual(['host', 'host'])
+    expect(leaders([host, second])).toEqual(['host', 'host'])
+  })
+
+  // nobody ever tells its new page that the party is its own: it takes it for that, and is right
+  test('the word of a host who reloaded without a storage still counts', async () => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['host', 'a', 'b'], ending)
+    await seconds(20)
+    hub.drop('host')
+    await seconds(2)
+    const host = member(hub, 'host', ending)
+    await host.join(hub.invite)
+    await seconds(15)
+    hub.drop('b')
+    await host.transferLeader('a')
+    await seconds(2)
+    hub.redial('b')
+    await seconds(12)
+    expect(leaders([host, parties[1]!, parties[2]!])).toEqual(['a', 'a', 'a'])
+  })
+
+  test('a friend who reloads while the host is still away does not come back sure that the party is its own', async () => {
+    const hub = createFakeRoomHub()
+    const host = member(hub, 'host', ending)
+    await host.create()
+    hub.drop('host', { asleep: true })
+    await seconds(40)
+    const storage = memoryStorage()
+    await member(hub, 'friend', { ...ending, storage }).join(hub.invite)
+    await seconds(20)
+    const kept = memoryStorage(Object.fromEntries(storage.values))
+    hub.drop('friend')
+    await seconds(2)
+    const friend = member(hub, 'friend', { ...ending, storage: kept })
+    await friend.resume()
+    await seconds(20)
+    hub.redial('host')
+    await seconds(20)
+    expect(owners([host, friend])).toEqual(['host', 'host'])
+    expect(leaders([host, friend])).toEqual(['host', 'host'])
   })
 
   test('a page that is loaded anew remembers whose party it was told it is, not who owned the room', async () => {
@@ -206,6 +350,8 @@ describe('everyone was away, and a guest is back first', () => {
     await settle()
     expect(parties[2]!.getState()).toEqual({ status: 'ended', reason: 'removed' })
     await expect(parties[1]!.ban('host')).rejects.toMatchObject({ code: first === 'host' ? 'not-authorized' : 'invalid-target' })
+    // the room keeps whoever opened it again
+    if (first === 'a') await expect(parties[0]!.kick('a')).rejects.toMatchObject({ code: 'invalid-target' })
   })
 
   test('the host can do so too when the guest who opened the room again was away as the host came back', async () => {

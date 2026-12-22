@@ -3,13 +3,14 @@
  *
  * `leader` hands the lead to `to`, and counts only from the owner or the current leader. `leader.sync`
  * tells a late or reloaded member who leads and since which room `seq`, and whose party it is (`owner`, which
- * versions before 0.0.4 leave out). `ping` and `pong` time a round trip to the leader (see clock.ts). `name` is
- * what the sender wants to be called. `social` carries one opaque `@banou/social` frame. `rpc` carries one osra
- * message to `to` on channel `ch`, and `rpc.err` refuses one. `f` is a broadcast of feature `f`.
+ * versions before 0.0.4 leave out), with `guess` when the sender was never told and only took the room's owner for
+ * it. `ping` and `pong` time a round trip to the leader (see clock.ts). `name` is what the sender wants to be
+ * called. `social` carries one opaque `@banou/social` frame. `rpc` carries one osra message to `to` on channel
+ * `ch`, and `rpc.err` refuses one. `f` is a broadcast of feature `f`.
  */
 export type WireMessage =
   | { wt: 1, t: 'leader', to: string }
-  | { wt: 1, t: 'leader.sync', leaderId: string, sinceSeq: number, owner?: string }
+  | { wt: 1, t: 'leader.sync', leaderId: string, sinceSeq: number, owner?: string, guess?: true }
   | { wt: 1, t: 'ping', n: number, at: number }
   | { wt: 1, t: 'pong', n: number, at: number, leader: number }
   | { wt: 1, t: 'name', name: string }
@@ -52,7 +53,10 @@ export const decodeWireMessage = (text: string): WireMessage | undefined => {
       return isId(value.to) ? { wt: 1, t: 'leader', to: value.to } : undefined
     case 'leader.sync':
       return isId(value.leaderId) && isSeq(value.sinceSeq) && (value.owner === undefined || isId(value.owner))
-        ? { wt: 1, t: 'leader.sync', leaderId: value.leaderId, sinceSeq: value.sinceSeq, ...value.owner !== undefined ? { owner: value.owner } : {} }
+        ? {
+          wt: 1, t: 'leader.sync', leaderId: value.leaderId, sinceSeq: value.sinceSeq,
+          ...value.owner !== undefined ? { owner: value.owner } : {}, ...value.guess === true ? { guess: true } : {},
+        }
         : undefined
     case 'ping':
       return isStamp(value.n) && isStamp(value.at) ? { wt: 1, t: 'ping', n: value.n, at: value.at } : undefined

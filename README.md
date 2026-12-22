@@ -55,7 +55,9 @@ A dropped connection does not end anything: the room holds a member's seat for 2
 
 `onOwnerLeave: 'end'` ends the party for everyone when the owner leaves. The default, `'fallback'`, keeps it going.
 
-A room ends once everyone has been away for 20 seconds, as when two people lock their phones for a break. Whoever is back first opens it again, and the room calls that one its owner. The party stays its owner's all the same: `ownerId()`, `isOwner()` and `onOwnerLeave` go by the member whose party it was, who has 30 seconds to come back too. Newcomers are told so, and the owner can still `kick` and `ban`, both of which take `@fkn/lib` 0.9.105 or later.
+A room ends once everyone has been away for 20 seconds, as when two people lock their phones for a break. Whoever is back first opens it again, and the room calls that one its owner. The party stays its owner's all the same: `ownerId()`, `isOwner()` and `onOwnerLeave` go by the member whose party it was, who has 30 seconds to come back too. Newcomers are told so. Somebody who opens the link while nobody else is there takes the party for their own, until its owner or anybody else who knows is back.
+
+The owner can still `kick` and `ban` after that, with `@fkn/lib` 0.9.105 or later, but not the one who opened the room again: a room never puts its own owner out. Whoever was banned before can come back, since a ban ends with the room.
 
 ## Names and pictures
 
@@ -121,8 +123,8 @@ const playback = (link: PlaybackLink) =>
       if (party.isLeader() && own) send(advance(own, own.at, Date.now()))
     }
     onMessage((payload) => { if (payload === null) asked ??= setTimeout(tell, 100) }, { ignoreSelf: true })
-    onLeaderChange(({ previousLeaderId, leaderId }) => {
-      if (leaderId !== previousLeaderId) heard = undefined
+    onLeaderChange(() => {
+      heard = undefined   // after a break it is long out of date
       if (party.isLeader()) tell()
       else send(null)   // this member joined, or was away for a moment: it asks
     })
@@ -150,7 +152,7 @@ What a feature gets:
 | `onMessage(listener, options?)` | every broadcast of this feature, in room order, with `{ from, self, replayed, seq, at }`. Options: `leaderOnly`, `ignoreSelf`, `ignoreReplayed` |
 | `rpc(handlers, options?)` | an RPC channel named `f:<feature>`, or `f:<feature>:<channel>` |
 | `onActive`, `onEnd` | a party became active (also called once after setup when one already is), or ended |
-| `onLeaderChange`, `onMemberJoin`, `onMemberLeave` | the same events the party has, removed with the feature |
+| `onLeaderChange`, `onMemberJoin`, `onMemberLeave` | who leads changed, as on the party, or somebody came or went. After a break or a restart of the rooms service, `onMemberJoin` comes again for members who never left, so that a feature can tell them where it is: for a "joined" notice, compare the `members` of the party's state |
 
 A broadcast is whatever a member sent, so check it before using it. `leaderOnly` is judged as each message is delivered, which makes it safe across a handoff.
 

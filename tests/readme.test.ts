@@ -19,7 +19,12 @@ const playback = new Function(
 const player = () => {
   const media = Object.assign(new EventTarget(), {
     paused: true, readyState: 4, duration: 1_000, currentTime: 100, playbackRate: 1,
-    play: async () => { if (media.paused) { media.paused = false; media.dispatchEvent(new Event('play')) } },
+    /** a locked phone plays nothing */
+    locked: false,
+    play: async () => {
+      if (media.locked) throw new DOMException('the page is hidden', 'NotAllowedError')
+      if (media.paused) { media.paused = false; media.dispatchEvent(new Event('play')) }
+    },
     pause: () => { if (!media.paused) { media.paused = true; media.dispatchEvent(new Event('pause')) } },
   })
   return media satisfies LinkableMedia
@@ -69,6 +74,25 @@ describe('the playback feature in the guide', () => {
     hub.redial('guest')
     await seconds(1)
     expect(guest.media.paused).toBe(true)
+  })
+
+  test('a guest who is back first from a long break goes on from where it was', async () => {
+    const { hub, host, guest } = await start()
+    await host.media.play()
+    await seconds(1)
+    for (const { media, party } of [host, guest]) {
+      hub.drop(party.selfId()!, { asleep: true })
+      media.locked = true
+      media.pause()
+    }
+    await seconds(600)
+    guest.media.locked = false
+    hub.redial('guest')
+    await seconds(1)
+    await guest.media.play()
+    await seconds(1)
+    expect(guest.media.paused).toBe(false)
+    expect(guest.media.currentTime).toBeLessThan(110)
   })
 
   test('a guest that reloads finds a paused host where it is', async () => {

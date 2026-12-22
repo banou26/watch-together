@@ -11,7 +11,7 @@ export type RpcPeerContext = {
   readonly peerId: string
   /** whether that peer leads the party now; read live, so a handoff shows without reconnecting */
   readonly isLeader: boolean
-  /** whether that peer owns the room now; read live */
+  /** whether it is that peer's party now; read live */
   readonly isOwner: boolean
   /** aborts when this connection ends: the peer left or restarted, the channel was disposed, or the party ended */
   readonly signal: AbortSignal

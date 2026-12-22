@@ -1,4 +1,4 @@
-// An installed app keeps the version it came with, so for a while a party holds members on 0.0.2 as well.
+// An installed app keeps the version it came with, so for a while a party holds members on 0.0.3 as well.
 import type { Party } from '../src'
 import type { FakeRoomHub } from './helpers/fake-room'
 

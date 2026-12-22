@@ -97,6 +97,7 @@ export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0, te
     if (!seats.size) {
       open = false
       owner = ''
+      blocked.clear()
     }
     return true
   }

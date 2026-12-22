@@ -110,7 +110,7 @@ type Session = {
    * party stays its owner's.
    */
   owner: string
-  /** whether it was told whose party it is, or remembers it, and did not just take the room's owner for it */
+  /** whether it opened the party, was told whose it is or remembers it, and did not just take the room's owner for it */
   told: boolean
   members: Set<string>
   leaderId: string
@@ -218,12 +218,12 @@ export const createParty = (options: CreatePartyOptions): Party => {
       else storage?.setItem(key, value)
     } catch {}
   }
-  // What a page that is loaded anew has to know: the party this tab is in, and whose it is. The room forgets the second once
-  // everyone was away, as when two phones were locked for a while and dropped their pages.
+  // What a page that is loaded anew has to know: the party this tab is in, and whose it is, unless that is only a guess. The
+  // room forgets the second once everyone was away, as when two phones were locked for a while and dropped their pages.
   const ownerKey = `${sessionKey}:owner`
-  const keep = (invite?: string, owner?: string) => {
-    write(sessionKey, invite)
-    write(ownerKey, owner)
+  const keep = (current?: Session) => {
+    write(sessionKey, current?.room.invite)
+    write(ownerKey, current?.told ? current.owner : undefined)
   }
   let ownName = displayName(read(nameKey))
 
@@ -249,7 +249,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
     if (!session || session.queue || state.status !== 'active') return
     const next = activeState(session)
     if (JSON.stringify(next) === JSON.stringify(state)) return
-    keep(session.room.invite, session.owner)
+    keep(session)
     setState(next)
   }
 
@@ -361,8 +361,8 @@ export const createParty = (options: CreatePartyOptions): Party => {
   const fallbackLeader = ({ room, owner, members }: Session): string =>
     members.has(owner) ? owner : Array.from(members).sort()[0] ?? room.self.id
 
-  const sayLeader = ({ owner, leaderId, leaderSeq }: Session) => {
-    say({ wt: 1, t: 'leader.sync', leaderId, sinceSeq: leaderSeq, owner })
+  const sayLeader = ({ owner, told, leaderId, leaderSeq }: Session) => {
+    say({ wt: 1, t: 'leader.sync', leaderId, sinceSeq: leaderSeq, owner, ...told ? {} : { guess: true } })
   }
 
   // An owner that reloaded or lost its connection may have missed a handoff, and nobody else may correct it. So it stops
@@ -442,24 +442,31 @@ export const createParty = (options: CreatePartyOptions): Party => {
     setLeader(current, to, seq, reason)
   }
 
-  const onLeaderSync = (current: Session, from: string, { leaderId, sinceSeq, owner }: LeaderSync, seq: number) => {
+  const onLeaderSync = (current: Session, from: string, { leaderId, sinceSeq, owner, guess }: LeaderSync, seq: number) => {
     // a sync tells of a lead taken earlier in the room's order, never at or past its own seq
     if (sinceSeq >= seq) return
-    const { room, members, established } = current
-    // by whom it took for the owner so far: a host told that the party is its own hears in the same word who leads
-    const owns = room.self.id === current.owner
-    const byOwner = from === current.owner
+    const { room, members, established, owner: taken } = current
+    // A friend who opened the link while the host was away takes the party for its own, until somebody who knows better says
+    // so. The host does it even while it listens: who has only guessed so far knows of no handoff it missed.
+    if (guess && current.told && owner !== taken) {
+      sayLeader(current)
+      return
+    }
     // A newcomer took the room's owner for the party's, until it is told. The last word is with the room's owner, so that
     // all end up with the same one.
     if (owner !== undefined && (!current.told || from === room.owner)) {
-      current.told = true
+      current.told ||= !guess
       if (owner !== current.owner) {
         current.owner = owner
         if (owner === room.self.id) listen(current)
         else expect(current, owner)
-        syncState()
       }
+      keep(current)
+      syncState()
     }
+    // who the owner is may come in the same word as who leads, from the one it took for the owner or from the owner itself
+    const owns = room.self.id === current.owner
+    const byOwner = from === taken || from === current.owner
     // The owner speaks for the party while it is here, any member once it is gone, and nobody corrects the owner.
     const settles = byOwner || !owns && (!members.has(current.owner) || current.missing.has(current.owner))
     // Whoever was told nothing yet takes the word of a member that says it leads, an owner that came back or reloaded too
@@ -472,7 +479,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
     // owner had not when it spoke.
     const older = byOwner && (!established || Date.now() - current.changedAt > OWNER_HEARD_MS)
     if (sinceSeq < current.leaderSeq && !older || sinceSeq === current.leaderSeq && !wins) return
-    if (!members.has(leaderId) || !members.has(from)) return
+    if (!members.has(leaderId)) return
     if (owns) current.ownerSynced = true
     else if (settles) current.established = true
     setLeader(current, leaderId, sinceSeq, 'sync')
@@ -502,8 +509,9 @@ export const createParty = (options: CreatePartyOptions): Party => {
           later(current, () => { current.answered -= 1 }, 1_000)
           say({ wt: 1, t: 'pong', n: message.n, at: message.at, leader: now() })
         }
-        // a leader never asks: this one reloaded and does not know that it leads, so about one of the others tells it each time
-        else if (from === current.leaderId && Math.random() * (current.members.size - 1) < 1) sayLeader(current)
+        // A leader never asks: this one reloaded and does not know that it leads. A member that only assumes it may be the one
+        // that reloaded, and waits until nobody told it better.
+        else if (from === current.leaderId && (current.established || Date.now() - current.changedAt > listenMs)) sayLeader(current)
         return
       case 'pong': {
         if (replayed || from !== current.leaderId) return
@@ -601,8 +609,8 @@ export const createParty = (options: CreatePartyOptions): Party => {
     // the room ended meanwhile and began again: no lead told from now on is older than the one this member knows
     if (seq < current.lastSeq) current.leaderSeq = 0
     current.lastSeq = seq
-    current.heardAt = Date.now()
-    listen(current)
+    // an owner that was alone has missed no handoff, and a friend who came meanwhile waits for it
+    if (members.size > 1) listen(current)
     const before = Array.from(members)
     const roster = await room.members().catch(() => undefined)
     if (session !== current) return
@@ -652,12 +660,12 @@ export const createParty = (options: CreatePartyOptions): Party => {
     const current: Session = {
       room,
       owner: owner ?? room.owner,
-      told: owner !== undefined,
+      told: created || owner !== undefined,
       members: new Set([room.self.id]),
       leaderId: room.owner,
       leaderSeq: 0,
       lastSeq: 0,
-      changedAt: 0,
+      changedAt: Date.now(),
       heardAt: Date.now(),
       established: false,
       ownerSynced: false,
@@ -669,7 +677,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
       answered: 0,
     }
     session = current
-    keep(room.invite, current.owner)
+    keep(current)
     void room.closed.then(({ reason }) => {
       if (session !== current) return
       const ended = END_REASONS.has(reason) ? reason as PartyEndReason : 'ended'
