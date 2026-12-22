@@ -5,7 +5,7 @@ import type { Party } from '../src'
 
 import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test'
 
-import { createFakeRoomHub, member } from './helpers/fake-room'
+import { createFakeRoomHub, member, memoryStorage } from './helpers/fake-room'
 
 // the named ones need rules that the first sixty do not: each goes wrong without one of them
 const SEEDS = [...Array(60).keys(), 117, 299, 381, 520, 1418, 1764, 1801]
@@ -28,11 +28,13 @@ const play = async (seed: number, onOwnerLeave: 'end' | 'fallback', tellsOwner: 
   const hub = createFakeRoomHub({ tellsOwner })
   const parties = new Map<string, Party>()
   const down = new Set<string>()
+  const storages = new Map<string, ReturnType<typeof memoryStorage>>()
   const steps: string[] = []
   const wrong: string[] = []
 
-  const open = (id: string) => {
-    const party = member(hub, id, { onOwnerLeave })
+  const open = (id: string, storage = memoryStorage()) => {
+    const party = member(hub, id, { onOwnerLeave, storage })
+    storages.set(id, storage)
     parties.set(id, party)
     let owner = ''
     party.subscribe((state) => {
@@ -86,8 +88,9 @@ const play = async (seed: number, onOwnerLeave: 'end' | 'fallback', tellsOwner: 
     else if (step === 'take') party!.reclaimLeader().catch(() => {})
     else {
       hub.drop(id, { asleep: step === 'sleep' })
+      const kept = memoryStorage(Object.fromEntries(storages.get(id)!.values))
       if (step === 'reload') parties.delete(id)
-      goDown(id, step === 'sleep' ? 60_000 : gap, step === 'reload' ? () => open(id) : redial)
+      goDown(id, step === 'sleep' ? 60_000 : gap, step === 'reload' ? () => open(id, kept) : redial)
     }
     await vi.advanceTimersByTimeAsync(after)
   }

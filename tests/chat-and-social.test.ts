@@ -508,12 +508,15 @@ describe('the party a tab comes back to', () => {
     const hub = createFakeRoomHub()
     const a = createParty({ rooms: hub.rooms('a') })
     await a.create()
-    expect(session.values.get('watch-together:invite')).toBe(hub.invite)
+    const kept = { 'watch-together:invite': hub.invite, 'watch-together:invite:owner': 'a' }
+    expect(Object.fromEntries(session.values)).toEqual(kept)
 
     const b = createParty({ rooms: hub.rooms('b'), storage: null })
     b.setName('Bo')
     await b.join(hub.invite)
-    expect(Array.from(session.values.keys())).toEqual(['watch-together:invite'])
+    expect(Object.fromEntries(session.values)).toEqual(kept)
+    await a.leave()
+    expect(session.values.size).toBe(0)
   })
 
   test('a storage that throws costs the memory and nothing else', async () => {

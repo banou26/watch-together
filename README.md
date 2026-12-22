@@ -35,7 +35,7 @@ await party.resume()
 
 A party holds no room until `create`, `join` or `resume`. Everything registered on it (listeners, features, RPC channels) stays from one party to the next.
 
-`resume` does nothing when this tab was in no party. A room whose members have all left opens again for whoever comes back, so a tab that resumes too late is alone in it, as its owner.
+`resume` does nothing when this tab was in no party. A room whose members have all left opens again for whoever comes back, so a tab that resumes too late is alone in it. The party is still its owner's, and with `onOwnerLeave: 'end'` it ends after 30 seconds unless the owner is back too.
 
 ## The leader
 
@@ -232,7 +232,7 @@ try {
 | Option | Default | What it sets |
 | --- | --- | --- |
 | `rooms` | required | `@fkn/lib/rooms`, or a loader for it |
-| `storage` | `sessionStorage` | where the invite to resume and the member's name are kept; `null` for nowhere |
+| `storage` | `sessionStorage` | where the invite to resume, whose party it is and the member's name are kept; `null` for nowhere |
 | `sessionKey`, `nameKey` | `watch-together:invite`, `watch-together:name` | the storage keys |
 | `social` | none | `social` of `@banou/social`, or a loader for it, for the names and pictures it proves |
 | `onOwnerLeave` | `'fallback'` | `'end'` ends the party when the owner leaves |

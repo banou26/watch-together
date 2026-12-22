@@ -16,7 +16,7 @@ import { createRpc } from './rpc.js'
 export type CreatePartyOptions = {
   /** `@fkn/lib/rooms`, or a loader for it */
   rooms: RoomsLoader
-  /** where the invite to resume and the member's name are kept; `sessionStorage` when there is one, `null` for nowhere */
+  /** where the invite to resume, whose party it is and the member's name are kept; `sessionStorage` when there is one, `null` for nowhere */
   storage?: StorageLike | null
   /** the storage key of the invite, `'watch-together:invite'` by default */
   sessionKey?: string
@@ -50,7 +50,7 @@ export type Party = {
   join: (invite: string) => Promise<void>
   /**
    * Rejoins the party this tab was in before a reload. Silent when there was none, or when the room refuses. If everyone
-   * left meanwhile the room opens again, with this member alone in it as its owner.
+   * left meanwhile the room opens again, with this member alone in it, and the party is still its owner's.
    */
   resume: () => Promise<void>
   leave: () => Promise<void>
@@ -110,7 +110,7 @@ type Session = {
    * party stays its owner's.
    */
   owner: string
-  /** whether it was told whose party it is, and did not just take the room's owner for it */
+  /** whether it was told whose party it is, or remembers it, and did not just take the room's owner for it */
   told: boolean
   members: Set<string>
   leaderId: string
@@ -218,6 +218,13 @@ export const createParty = (options: CreatePartyOptions): Party => {
       else storage?.setItem(key, value)
     } catch {}
   }
+  // What a page that is loaded anew has to know: the party this tab is in, and whose it is. The room forgets the second once
+  // everyone was away, as when two phones were locked for a while and dropped their pages.
+  const ownerKey = `${sessionKey}:owner`
+  const keep = (invite?: string, owner?: string) => {
+    write(sessionKey, invite)
+    write(ownerKey, owner)
+  }
   let ownName = displayName(read(nameKey))
 
   const setState = (next: PartyState) => {
@@ -241,7 +248,9 @@ export const createParty = (options: CreatePartyOptions): Party => {
   const syncState = () => {
     if (!session || session.queue || state.status !== 'active') return
     const next = activeState(session)
-    if (JSON.stringify(next) !== JSON.stringify(state)) setState(next)
+    if (JSON.stringify(next) === JSON.stringify(state)) return
+    keep(session.room.invite, session.owner)
+    setState(next)
   }
 
   // throws when the frame cannot go out at all; the promise rejects when the room refused it
@@ -420,7 +429,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
   const end = async (reason: PartyEndReason) => {
     const leaving = session?.room
     detach(reason)
-    write(sessionKey, undefined)
+    keep()
     setState({ status: 'ended', reason })
     await leaving?.leave().catch(() => {})
   }
@@ -635,15 +644,15 @@ export const createParty = (options: CreatePartyOptions): Party => {
     emit(presenceListeners)
   }
 
-  const attach = async (room: RoomLike, generation: number, created: boolean) => {
+  const attach = async (room: RoomLike, generation: number, created: boolean, owner?: string) => {
     if (generation !== openGeneration) {
       await room.leave().catch(() => {})
       return
     }
     const current: Session = {
       room,
-      owner: room.owner,
-      told: false,
+      owner: owner ?? room.owner,
+      told: owner !== undefined,
       members: new Set([room.self.id]),
       leaderId: room.owner,
       leaderSeq: 0,
@@ -660,12 +669,12 @@ export const createParty = (options: CreatePartyOptions): Party => {
       answered: 0,
     }
     session = current
-    write(sessionKey, room.invite)
+    keep(room.invite, current.owner)
     void room.closed.then(({ reason }) => {
       if (session !== current) return
       const ended = END_REASONS.has(reason) ? reason as PartyEndReason : 'ended'
       detach(ended)
-      write(sessionKey, undefined)
+      keep()
       setState({ status: 'ended', reason: ended })
     })
 
@@ -684,7 +693,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
     if (session !== current) return
 
     if (roster) current.members = new Set([room.self.id, ...roster.map(member => member.id)])
-    if (room.owner) expect(current, room.owner)
+    if (current.owner) expect(current, current.owner)
     current.leaderId = fallbackLeader(current)
     // Known where there is nobody to learn it from, else assumed until somebody says. An owner that finds its room empty may
     // have handed the lead to a member whose connection is down.
@@ -721,22 +730,23 @@ export const createParty = (options: CreatePartyOptions): Party => {
 
   const open = async (invite: string | undefined, start: (api: RoomsApi) => Promise<RoomLike>, resuming = false) => {
     const generation = ++openGeneration
+    const owner = invite && read(sessionKey) === invite && read(ownerKey) || undefined
     const previous = session?.room
     detach('left')
     // a tab that reloads again while it is coming back still has to find its party
-    if (!resuming) write(sessionKey, undefined)
+    if (!resuming) keep()
     setState({ status: 'joining', invite: invite ?? '' })
     await previous?.leave().catch(() => {})
     if (generation !== openGeneration) return
     try {
       const api = typeof options.rooms === 'function' ? await options.rooms() : options.rooms
       if (generation !== openGeneration) return
-      await attach(await start(api), generation, invite === undefined)
+      await attach(await start(api), generation, invite === undefined, owner)
     } catch (error) {
       if (generation !== openGeneration) return
       const failed = session?.room
       detach('left')
-      write(sessionKey, undefined)
+      keep()
       void failed?.leave().catch(() => {})
       // a resume that finds no room is a party that ended while the tab was closed, with nothing to announce
       setState(resuming ? { status: 'idle' } : { status: 'failed', code: isRoomsError(error) ? error.code : 'unknown' })
@@ -772,7 +782,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
       openGeneration += 1
       if (session) await end('left')
       else if (state.status === 'joining') {
-        write(sessionKey, undefined)
+        keep()
         setState({ status: 'idle' })
       }
     },
