@@ -1,4 +1,4 @@
-// An installed app keeps the version it came with, so for a while a party holds members on 0.0.3 as well.
+// An installed app keeps the version it came with, so for a while a party holds members on 0.0.2 as well.
 import type { Party } from '../src'
 import type { FakeRoomHub } from './helpers/fake-room'
 
@@ -37,6 +37,43 @@ test.for([[0.5], [5], [15], [5, 2]])('a host whose connection was down keeps the
   await seconds(60)
   expect([host.leaderId(), guest.leaderId()]).toEqual(['host', 'host'])
   expect(new Set(led)).toEqual(new Set(['host']))
+})
+
+// it takes the party for its own then, and nothing in its words tells that this is a guess
+test('a host whose line drops once more is not taken along by an old guest who opened the room again', async () => {
+  const hub = createFakeRoomHub()
+  const host = member(hub, 'host', options)
+  await host.create()
+  await seconds(5)
+  hub.drop('host', { asleep: true })
+  await seconds(37)
+  await old(hub, 'guest').join(hub.invite)
+  await seconds(3)
+  hub.redial('host')
+  await seconds(60)
+  hub.drop('host')
+  await seconds(2)
+  hub.redial('host')
+  await seconds(60)
+  expect(host.leaderId()).toBe('host')
+})
+
+test('a newcomer whom nobody can tell whose party it is believes an old host', async () => {
+  const hub = createFakeRoomHub()
+  const host = old(hub, 'host')
+  await host.create()
+  hub.drop('host', { asleep: true })
+  await seconds(40)
+  const friend = member(hub, 'friend')
+  await friend.join(hub.invite)
+  await seconds(5)
+  hub.redial('host')
+  await seconds(5)
+  await friend.leave()
+  const late = member(hub, 'b')
+  await late.join(hub.invite)
+  await seconds(60)
+  expect([host.leaderId(), late.leaderId()]).toEqual(['host', 'host'])
 })
 
 test('an old guest that passed the lead on meanwhile is still believed', async () => {

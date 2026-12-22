@@ -455,6 +455,8 @@ export const createParty = (options: CreatePartyOptions): Party => {
       sayLeader(current)
       return
     }
+    // 0.0.2 does the same and cannot say that it guessed. Since the start only the owner leads, whom this member knows.
+    if (current.told && owner === undefined && sinceSeq === 0) return
     // A newcomer took the room's owner for the party's, until it is told. The last word is with the room's owner, so that
     // all end up with the same one.
     if (owner !== undefined && (!current.told || from === room.owner)) {
