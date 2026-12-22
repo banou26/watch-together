@@ -293,11 +293,13 @@ describe('a member that was not there for a handoff', () => {
     await settle()
     expect(leaders(parties)).toEqual(['a', 'a', 'a'])
 
-    // the same words from the owner are believed
+    // the same words from the owner are believed, the last ones where the numbers do not tell
     const owner = hub.simulateSilentReload('a')
-    await owner.send(frame({ t: 'leader.sync', leaderId: 'c', sinceSeq }))
-    await settle()
-    expect(leaders(parties.slice(1))).toEqual(['c', 'c'])
+    for (const leaderId of ['c', 'd']) {
+      await owner.send(frame({ t: 'leader.sync', leaderId, sinceSeq }))
+      await settle()
+      expect(leaders(parties.slice(1))).toEqual([leaderId, leaderId])
+    }
   })
 
   test('a sync older than what a member knows changes nothing', async () => {
@@ -369,7 +371,7 @@ describe('an owner that reloads unnoticed', () => {
     expect(framesOf(hub, 'leader.sync', 'a')).toHaveLength(before)
     await vi.advanceTimersByTimeAsync(100)
     expect(framesOf(hub, 'leader.sync', 'a').slice(before).map(entry => entry.frame)).toEqual([
-      { wt: 1, t: 'leader.sync', leaderId: 'b', sinceSeq: handoff, owner: 'a' },
+      { wt: 1, t: 'leader.sync', leaderId: 'b', sinceSeq: handoff, before: 0, owner: 'a', guess: false },
     ])
     expect(leaderSeqs([reloaded, b, c])).toEqual([handoff, handoff, handoff])
   })
@@ -776,6 +778,21 @@ describe('a connection that drops', () => {
     expect(leaders([leader === 'b' ? z : b])).toEqual([leader])
   })
 
+  // the owner would have said so within ten seconds
+  test.for([1, 9])('a guest that missed a handoff follows the right one, though the owner leaves %s s after it is back', async (after) => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['host', 'a', 'd', 'e'])
+    await vi.advanceTimersByTimeAsync(21_000)
+    hub.drop('e')
+    await parties[0]!.transferLeader('d')
+    await vi.advanceTimersByTimeAsync(9_000)
+    hub.redial('e')
+    await vi.advanceTimersByTimeAsync(after * 1_000)
+    await parties[0]!.leave()
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(leaders(parties.slice(1))).toEqual(['d', 'd', 'd'])
+  })
+
   test('the only member of a room that names no owner leads it', async () => {
     const hub = createFakeRoomHub()
     const rooms = hub.rooms('a')
@@ -783,6 +800,23 @@ describe('a connection that drops', () => {
     await a.join(hub.invite)
     await settle()
     expect(a.getState()).toMatchObject({ leader: 'a', isLeader: true, members: ['a'] })
+  })
+
+  test('a newcomer to a room that names no owner is told who leads', async () => {
+    const hub = createFakeRoomHub()
+    const parties = ['a', 'c', 'd'].map((id) => {
+      const rooms = hub.rooms(id)
+      return member(hub, id, { rooms: { ...rooms, join: async invite => ({ ...await rooms.join(invite), owner: '' }) } })
+    })
+    for (const party of parties.slice(0, 2)) {
+      await party.join(hub.invite)
+      await settle()
+    }
+    await parties[0]!.transferLeader('c')
+    await settle()
+    await parties[2]!.join(hub.invite)
+    await vi.advanceTimersByTimeAsync(11_000)
+    expect(leaders(parties)).toEqual(['c', 'c', 'c'])
   })
 
   test('features know of a member who was reloading as this one joined, and are asked again once a connection is back', async () => {
@@ -857,5 +891,43 @@ describe('the room types this library names', () => {
     // @ts-expect-error a room that cannot send is not a RoomLike, so the lines above are real checks
     const short = (room: Omit<fknRooms.Room, 'send'>): RoomLike => room
     expect([fits, short]).toHaveLength(2)
+  })
+})
+
+// an account is one member on all of its devices, and one of them may have missed who leads
+describe('the owner on two devices', () => {
+  const saysElsewhere = (leaderId: string, sinceSeq: number) => ({ wt: 1, t: 'leader.sync', leaderId, sinceSeq, before: 0, owner: 'host', guess: false })
+
+  test('takes the newer lead that its other device knows of, and not an older one', async () => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['host', 'b', 'c'])
+    await parties[0]!.transferLeader('b')
+    await parties[0]!.transferLeader('c')
+    await vi.advanceTimersByTimeAsync(20_000)
+    const [handoff] = leaderSeqs(parties)
+    hub.elsewhere('host', saysElsewhere('b', handoff! - 1))
+    await settle()
+    expect(parties[0]!.leaderId()).toBe('c')
+    // the guests go by whatever the owner says, so its devices have to end up with the same
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(leaders(parties)).toEqual(['c', 'c', 'c'])
+
+    hub.elsewhere('host', saysElsewhere('b', handoff! + 1))
+    await settle()
+    expect(leaders(parties)).toEqual(['b', 'b', 'b'])
+  })
+
+  test('takes the same one on both when nobody can tell which lead is newer', async () => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['host', 'b', 'x'])
+    await parties[0]!.transferLeader('x')
+    await vi.advanceTimersByTimeAsync(20_000)
+    const [handoff] = leaderSeqs(parties)
+    hub.elsewhere('host', saysElsewhere('b', handoff!))
+    await settle()
+    expect(leaders(parties)).toEqual(['b', 'b', 'b'])
+    hub.elsewhere('host', saysElsewhere('x', handoff!))
+    await settle()
+    expect(parties[0]!.leaderId()).toBe('b')
   })
 })

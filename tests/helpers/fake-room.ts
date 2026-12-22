@@ -275,6 +275,12 @@ export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0, te
       const event = { type: 'message', message: { seq: ++seq, from, at: Date.now(), text, envelope: null }, replayed: true } as RoomEventLike
       dispatch(() => { for (const listener of Array.from(connection?.listeners ?? [])) listener(event) })
     },
+    /** A message that a member sends from another of its devices, which are one member to the room. */
+    elsewhere: (id: string, frame: Record<string, unknown>) => {
+      const entry: WireEntry = { seq: ++seq, from: id, text: JSON.stringify(frame), frame }
+      wire.push(entry)
+      broadcast({ type: 'message', message: { seq: entry.seq, from: id, at: Date.now(), text: entry.text, envelope: null }, replayed: false } as RoomEventLike)
+    },
     /** Any event, to every member: `{ type: 'claim', ... }` and the like. */
     emit: (event: RoomEventLike) => broadcast(event),
   }

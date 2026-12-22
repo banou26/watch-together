@@ -9,17 +9,17 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vite-plus/tes
 
 import { defineFeature } from '../src'
 import { chatFeature } from '../src/chat'
-import { createFakeRoomHub, member, memoryStorage, partyOf, settle } from './helpers/fake-room'
+import { createFakeRoomHub, framesOf, member, memoryStorage, partyOf, settle } from './helpers/fake-room'
 
 const seconds = (count: number) => vi.advanceTimersByTimeAsync(count * 1_000)
 const leaders = (parties: readonly Party[]) => parties.map(party => party.leaderId())
 const owners = (parties: readonly Party[]) => parties.map(party => party.ownerId())
 const ending = { onOwnerLeave: 'end' } as const
 
-/** Everyone sleeps for a minute, and comes back in this order, `gap` seconds apart. */
-const sleep = async (hub: FakeRoomHub, order: readonly string[], gap: number) => {
+/** Everyone sleeps for a minute, or for `away` seconds, and comes back in this order, `gap` seconds apart. */
+const sleep = async (hub: FakeRoomHub, order: readonly string[], gap: number, away = 60) => {
   for (const id of hub.memberIds()) hub.drop(id, { asleep: true })
-  await seconds(60)
+  await seconds(away)
   expect(hub.memberIds()).toEqual([])
   for (const id of order) {
     hub.redial(id)
@@ -61,6 +61,57 @@ describe('everyone was away, and a guest is back first', () => {
     expect(leaders(parties)).toEqual(['host', 'host', 'host'])
   })
 
+  // its phone was locked long before the break, so it knows no better than that it leads
+  test.for([['host', 'b', 'c'], ['b', 'host', 'c']])('whoever led long before the break does not lead after it, back in the order %s, %s, %s', async (order) => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['host', 'b', 'c'], ending)
+    await parties[0]!.transferLeader('b')
+    await seconds(5)
+    hub.drop('b', { asleep: true })
+    await seconds(300)
+    expect(parties[0]!.isLeader()).toBe(true)
+    await sleep(hub, order, 4)
+    await seconds(60)
+    expect(leaders(parties)).toEqual(['host', 'host', 'host'])
+  })
+
+  // the room it comes back to has counted past all that it heard, so the numbers do not tell that it is another one
+  test.for([60, 900])('a host who slept follows whoever leads by then, %s s after the room was opened again', async (after) => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['host', 'b'])
+    await seconds(120)
+    hub.drop('host')
+    await seconds(3)
+    hub.redial('host')
+    await seconds(60)
+    hub.drop('host', { asleep: true })
+    await seconds(300)
+    hub.drop('b', { asleep: true })
+    await seconds(60)
+    hub.redial('b')
+    await seconds(after)
+    hub.redial('host')
+    await seconds(60)
+    expect(leaders(parties)).toEqual(['b', 'b'])
+  })
+
+  // nobody ever took the lead, so there are no numbers to go by
+  test('a host who was alone before the break leads again, also when others went on without it', async () => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['host', 'a', 'b'])
+    for (const id of ['a', 'b']) hub.drop(id, { asleep: true })
+    await seconds(25)
+    expect(parties[0]!.getState()).toMatchObject({ members: ['host'] })
+    hub.drop('host', { asleep: true })
+    await seconds(30)
+    for (const id of ['a', 'b']) hub.redial(id)
+    await seconds(60)
+    expect(leaders(parties.slice(1))).toEqual(['a', 'a'])
+    hub.redial('host')
+    await seconds(1)
+    expect(leaders(parties)).toEqual(['host', 'host', 'host'])
+  })
+
   test('a newcomer is told whose party it is, and leaves with everyone else once the host does', async () => {
     const hub = createFakeRoomHub()
     const parties = await partyOf(hub, ['host', 'a'], ending)
@@ -77,12 +128,12 @@ describe('everyone was away, and a guest is back first', () => {
   })
 
   // what the old room counted is far ahead of the new one, which takes no word about a lead that is yet to come
-  test('a newcomer learns who leads after a long evening too, and once that one has left', async () => {
+  test.for([21, 60])('a newcomer learns who leads after a long evening and a break of %s s too, and once that one has left', async (away) => {
     const hub = createFakeRoomHub()
     const parties = await partyOf(hub, ['host', 'a', 'b'])
     await seconds(600)
     await parties[0]!.transferLeader('b')
-    await sleep(hub, ['a', 'host', 'b'], 2)
+    await sleep(hub, ['a', 'host', 'b'], 2, away)
     const late = member(hub, 'late')
     await late.join(hub.invite)
     await settle()
@@ -292,7 +343,9 @@ describe('everyone was away, and a guest is back first', () => {
     await seconds(2)
     const host = member(hub, 'host', ending)
     await host.join(hub.invite)
-    await seconds(15)
+    await seconds(25)
+    // it is no guess that anybody has to answer
+    expect(framesOf(hub, 'leader.sync').at(-1)).toMatchObject({ from: 'host', frame: { owner: 'host', guess: true } })
     hub.drop('b')
     await host.transferLeader('a')
     await seconds(2)

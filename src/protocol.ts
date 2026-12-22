@@ -2,15 +2,16 @@
  * What crosses the room, as data. Every frame is one text message `{ wt: 1, t, ... }`.
  *
  * `leader` hands the lead to `to`, and counts only from the owner or the current leader. `leader.sync`
- * tells a late or reloaded member who leads and since which room `seq`, and whose party it is (`owner`, which
- * versions before 0.0.4 leave out), with `guess` when the sender was never told and only took the room's owner for
- * it. `ping` and `pong` time a round trip to the leader (see clock.ts). `name` is what the sender wants to be
- * called. `social` carries one opaque `@banou/social` frame. `rpc` carries one osra message to `to` on channel
- * `ch`, and `rpc.err` refuses one. `f` is a broadcast of feature `f`.
+ * tells a late or reloaded member who leads and since which room `seq` (`before`: in the count of the room before it
+ * ended and began again), and whose party it is: `owner`, with `guess` when the sender was never told and only took
+ * the room's owner for it. Versions before 0.0.4 leave the last three out. `ping` and `pong` time a round trip to
+ * the leader (see clock.ts). `name` is what the sender wants to be called. `social` carries one opaque
+ * `@banou/social` frame. `rpc` carries one osra message to `to` on channel `ch`, and `rpc.err` refuses one. `f` is a
+ * broadcast of feature `f`.
  */
 export type WireMessage =
   | { wt: 1, t: 'leader', to: string }
-  | { wt: 1, t: 'leader.sync', leaderId: string, sinceSeq: number, owner?: string, guess?: true }
+  | { wt: 1, t: 'leader.sync', leaderId: string, sinceSeq: number, before: number, owner?: string, guess: boolean }
   | { wt: 1, t: 'ping', n: number, at: number }
   | { wt: 1, t: 'pong', n: number, at: number, leader: number }
   | { wt: 1, t: 'name', name: string }
@@ -52,10 +53,10 @@ export const decodeWireMessage = (text: string): WireMessage | undefined => {
     case 'leader':
       return isId(value.to) ? { wt: 1, t: 'leader', to: value.to } : undefined
     case 'leader.sync':
-      return isId(value.leaderId) && isSeq(value.sinceSeq) && (value.owner === undefined || isId(value.owner))
+      return isId(value.leaderId) && isSeq(value.sinceSeq)
         ? {
-          wt: 1, t: 'leader.sync', leaderId: value.leaderId, sinceSeq: value.sinceSeq,
-          ...value.owner !== undefined ? { owner: value.owner } : {}, ...value.guess === true ? { guess: true } : {},
+          wt: 1, t: 'leader.sync', leaderId: value.leaderId, sinceSeq: value.sinceSeq, before: isSeq(value.before) ? value.before : 0,
+          ...isId(value.owner) ? { owner: value.owner } : {}, guess: value.guess === true,
         }
         : undefined
     case 'ping':

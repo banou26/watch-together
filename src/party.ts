@@ -115,6 +115,8 @@ type Session = {
   members: Set<string>
   leaderId: string
   leaderSeq: number
+  /** what `leaderSeq` was in the room as it was before it began again, for a lead as old as that; 0 for any other */
+  before: number
   lastSeq: number
   /** whether this member's leader is known rather than assumed; an assumed one never speaks for the party */
   established: boolean
@@ -345,9 +347,10 @@ export const createParty = (options: CreatePartyOptions): Party => {
     for (const feature of Array.from(features.values())) emit(feature.leader, change)
   }
 
-  const setLeader = (current: Session, leaderId: string, seq: number, reason: LeaderChangeReason) => {
+  const setLeader = (current: Session, leaderId: string, seq: number, reason: LeaderChangeReason, before = 0) => {
     const previousLeaderId = current.leaderId
     current.leaderSeq = seq
+    current.before = before
     if (leaderId !== previousLeaderId) {
       current.leaderId = leaderId
       current.changedAt = Date.now()
@@ -361,17 +364,17 @@ export const createParty = (options: CreatePartyOptions): Party => {
   const fallbackLeader = ({ room, owner, members }: Session): string =>
     members.has(owner) ? owner : Array.from(members).sort()[0] ?? room.self.id
 
-  const sayLeader = ({ owner, told, leaderId, leaderSeq }: Session) => {
-    say({ wt: 1, t: 'leader.sync', leaderId, sinceSeq: leaderSeq, owner, ...told ? {} : { guess: true } })
+  const sayLeader = ({ owner, told, leaderId, leaderSeq, before }: Session) => {
+    say({ wt: 1, t: 'leader.sync', leaderId, sinceSeq: leaderSeq, before, owner, guess: !told })
   }
 
-  // An owner that reloaded or lost its connection may have missed a handoff, and nobody else may correct it. So it stops
-  // saying who leads and listens for whoever does. The window has an end because an owner that stayed unsure would take
-  // any member's claim, however late.
+  // Whoever reloaded or lost its connection may have missed a handoff, and only assumes who leads until somebody says. Nobody
+  // corrects the owner, so that one stops saying it as well and listens for whoever does. The window has an end because an
+  // owner that stayed unsure would take any member's claim, however late.
   const listen = (current: Session) => {
     const { id } = current.room.self
-    if (id !== current.owner) return
     current.established = false
+    if (id !== current.owner) return
     current.ownerSynced = false
     cancel(current, current.listening)
     current.listening = later(current, () => {
@@ -442,7 +445,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
     setLeader(current, to, seq, reason)
   }
 
-  const onLeaderSync = (current: Session, from: string, { leaderId, sinceSeq, owner, guess }: LeaderSync, seq: number) => {
+  const onLeaderSync = (current: Session, from: string, { leaderId, sinceSeq, before, owner, guess }: LeaderSync, seq: number) => {
     // a sync tells of a lead taken earlier in the room's order, never at or past its own seq
     if (sinceSeq >= seq) return
     const { room, members, established, owner: taken } = current
@@ -467,22 +470,24 @@ export const createParty = (options: CreatePartyOptions): Party => {
     // who the owner is may come in the same word as who leads, from the one it took for the owner or from the owner itself
     const owns = room.self.id === current.owner
     const byOwner = from === taken || from === current.owner
-    // The owner speaks for the party while it is here, any member once it is gone, and nobody corrects the owner.
+    // The owner speaks for the party while it is here, any member once it is gone. Nobody corrects the owner but another of
+    // its own devices, which are one member to the room.
     const settles = byOwner || !owns && (!members.has(current.owner) || current.missing.has(current.owner))
     // Whoever was told nothing yet takes the word of a member that says it leads, an owner that came back or reloaded too
     // until its window closes. The latest lead wins, as a leader that just handed over may still name itself.
     if (!settles && (established || from !== leaderId)) return
-    // A fallback counts from the last message heard, which may be the one that gave somebody else the lead. Nobody can tell
-    // who is right then, so everyone takes the same one.
-    const wins = owns ? !current.ownerSynced : byOwner || !established || leaderId < current.leaderId
+    const newer = sinceSeq - current.leaderSeq || before - current.before
     // The owner's word holds even when it names an older lead, but for a newer one this member heard of so lately that the
     // owner had not when it spoke.
-    const older = byOwner && (!established || Date.now() - current.changedAt > OWNER_HEARD_MS)
-    if (sinceSeq < current.leaderSeq && !older || sinceSeq === current.leaderSeq && !wins) return
+    if (newer < 0 && !(byOwner && !owns && Date.now() - current.changedAt > OWNER_HEARD_MS)) return
+    // A fallback counts from the last message heard, which may be the one that gave somebody else the lead. Nobody can tell
+    // who is right then, so everyone takes the same one.
+    const knows = established || current.ownerSynced
+    if (newer === 0 && !(byOwner && !owns || !knows || leaderId < current.leaderId)) return
     if (!members.has(leaderId)) return
     if (owns) current.ownerSynced = true
     else if (settles) current.established = true
-    setLeader(current, leaderId, sinceSeq, 'sync')
+    setLeader(current, leaderId, sinceSeq, 'sync', before)
   }
 
   const onMessage = (current: Session, { seq, from, at, text }: RoomMessageLike, replayed: boolean) => {
@@ -498,7 +503,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
         if (!replayed) onLeaderFrame(current, from, message.to, seq)
         return
       case 'leader.sync':
-        if (!replayed && !self) onLeaderSync(current, from, message, seq)
+        if (!replayed) onLeaderSync(current, from, message, seq)
         return
       case 'ping':
         if (replayed || self) return
@@ -509,9 +514,8 @@ export const createParty = (options: CreatePartyOptions): Party => {
           later(current, () => { current.answered -= 1 }, 1_000)
           say({ wt: 1, t: 'pong', n: message.n, at: message.at, leader: now() })
         }
-        // A leader never asks: this one reloaded and does not know that it leads. A member that only assumes it may be the one
-        // that reloaded, and waits until nobody told it better.
-        else if (from === current.leaderId && (current.established || Date.now() - current.changedAt > listenMs)) sayLeader(current)
+        // a leader never asks: this one reloaded and does not know that it leads
+        else if (from === current.leaderId) sayLeader(current)
         return
       case 'pong': {
         if (replayed || from !== current.leaderId) return
@@ -606,8 +610,12 @@ export const createParty = (options: CreatePartyOptions): Party => {
   // next beat, and the features ask for the rest, or tell it again where this member leads.
   const onRejoined = async (current: Session, seq: number) => {
     const { room, members } = current
-    // the room ended meanwhile and began again: no lead told from now on is older than the one this member knows
-    if (seq < current.lastSeq) current.leaderSeq = 0
+    // The room may have ended meanwhile and begun again, and no lead told from now on is older than the one this member knows.
+    // Its count shows that only until it passes the last one heard, and whoever heard nothing for so long had lost its seat.
+    if (seq < current.lastSeq || Date.now() - current.heardAt > MISSING_MS) {
+      current.before ||= current.leaderSeq
+      current.leaderSeq = 0
+    }
     current.lastSeq = seq
     // an owner that was alone has missed no handoff, and a friend who came meanwhile waits for it
     if (members.size > 1) listen(current)
@@ -664,8 +672,9 @@ export const createParty = (options: CreatePartyOptions): Party => {
       members: new Set([room.self.id]),
       leaderId: room.owner,
       leaderSeq: 0,
+      before: 0,
       lastSeq: 0,
-      changedAt: Date.now(),
+      changedAt: 0,
       heardAt: Date.now(),
       established: false,
       ownerSynced: false,
