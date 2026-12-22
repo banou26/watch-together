@@ -361,21 +361,22 @@ export const createParty = (options: CreatePartyOptions): Party => {
     }, listenMs)
   }
 
+  /** Takes a member off the missing, and says whether it was one. */
+  const found = (current: Session, id: string): boolean => {
+    cancel(current, current.missing.get(id))
+    return current.missing.delete(id)
+  }
   // The room's list leaves out a member whose connection is down, and nothing is said when it is back. So one that is not
-  // listed is still here until it left, or until it stayed silent for as long as coming back can take.
+  // listed is still here until it left, or until it stayed silent for as long as coming back can take. That starts over
+  // whenever this member comes back itself: what it could not hear was no silence.
   const miss = (current: Session, id: string) => {
-    if (current.missing.has(id)) return
+    found(current, id)
     current.missing.set(id, later(current, () => onLeft(current, id), missingMs))
     // 0.0.2 says nothing on coming back, and then for up to a minute. So one that is still silent after its hold is asked
     // once: every version answers a call to a channel it does not have. One at a time, for the room's limit on messages.
     later(current, () => {
       if (current.missing.has(id)) say({ wt: 1, t: 'rpc', to: id, ch: 'watch-together:here', m: { type: 'announce', uuid: 'here' } })
     }, SEAT_HOLD_MS + 2_000 + current.missing.size * 100)
-  }
-  /** Takes a member off the missing, and says whether it was one. */
-  const found = (current: Session, id: string): boolean => {
-    cancel(current, current.missing.get(id))
-    return current.missing.delete(id)
   }
   const ownerAway = ({ room, members, missing }: Session) => !members.has(room.owner) || missing.has(room.owner)
   // One word at once from a member that came or came back, or whoever misses it here would doubt it for as long as it only

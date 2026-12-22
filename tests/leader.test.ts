@@ -678,6 +678,20 @@ describe('a connection that drops', () => {
   })
 
   // `quiet` is seated and never says a word, so only the room's list and events tell of it
+  // the host is back from 15 to 21 s, just when the guest is away
+  test('what a guest missed while it was offline itself is not taken for silence of the host', async () => {
+    const hub = createFakeRoomHub()
+    const [host, guest] = await partyOf(hub, ['host', 'guest'], { onOwnerLeave: 'end' }) as [Party, Party]
+    const outages = [[0, 'host', 15], [1, 'guest', 2], [14, 'guest', 22], [21, 'host', 38]] as const
+    for (const [from, id, to] of outages) {
+      setTimeout(() => hub.drop(id), from * 1_000)
+      setTimeout(() => hub.redial(id), to * 1_000)
+    }
+    await minutes(2)
+    expect([host, guest].map(party => party.getState().status)).toEqual(['active', 'active'])
+    expect(leaders([host, guest])).toEqual(['host', 'host'])
+  })
+
   test('a large party that hears its leader again does not ask it all at once', async () => {
     let turn = 0
     vi.spyOn(Math, 'random').mockImplementation(() => (turn++ % 14) / 14)
