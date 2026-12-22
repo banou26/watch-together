@@ -17,6 +17,7 @@ export type WireMessage =
   | { wt: 1, t: 'rpc', to: string, ch: string, m: object }
   | { wt: 1, t: 'rpc.err', to: string, ch: string, code: 'no-channel' | 'reset', uuid?: string }
   | { wt: 1, t: 'f', f: string, d: unknown }
+  | { wt: 1, t: 'here' }
 
 export const NAME_MAX_CHARS = 32
 export const SOCIAL_MAX_CHARS = 3_500

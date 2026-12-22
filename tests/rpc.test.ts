@@ -240,7 +240,7 @@ describe('a peer that leaves', () => {
     const [a, b] = await partyOf(hub, ['a', 'b']) as [Party, Party]
     const channel = a.rpc.channel('math', api('a'))
     b.rpc.channel('math', api('b'))
-    hub.drop(entry => entry.frame?.t === 'rpc' && entry.from === 'b')
+    hub.lose(entry => entry.frame?.t === 'rpc' && entry.from === 'b')
     const connecting = channel.peer('b')
     expect(await pending(connecting)).toBe(true)
     hub.disconnect('b')
@@ -340,7 +340,7 @@ describe('a handshake that stalls', () => {
     const [a, b] = await partyOf(hub, ['a', 'b'], { rpc: { handshakeTimeoutMs: 3_000 } }) as [Party, Party]
     const channel = a.rpc.channel('math', api('a'))
     b.rpc.channel('math', api('b'))
-    const undrop = hub.drop(entry => entry.frame?.t === 'rpc' && entry.from === 'b')
+    const undrop = hub.lose(entry => entry.frame?.t === 'rpc' && entry.from === 'b')
 
     const connecting = channel.peer('b')
     const result = settled(connecting)
@@ -367,7 +367,7 @@ describe('a handshake that stalls', () => {
     const [a, b] = await partyOf(hub, ['a', 'b'], { rpc: { handshakeTimeoutMs: 30_000 } }) as [Party, Party]
     const channel = a.rpc.channel('math', api('a'))
     b.rpc.channel('math', api('b'))
-    const undrop = hub.drop(entry => entry.frame?.t === 'rpc' && entry.from === 'b')
+    const undrop = hub.lose(entry => entry.frame?.t === 'rpc' && entry.from === 'b')
 
     const impatient = settled(channel.peer('b', { timeoutMs: 500 }))
     const controller = new AbortController()

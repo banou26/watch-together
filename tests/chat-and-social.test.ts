@@ -1,8 +1,8 @@
 // What sits on top of the room for the people in it: features (chat is one, built the way an app builds its
 // own), names and verified identities, who may put whom out, and the party a tab comes back to after a reload.
-import type { FeatureMessageMeta, Party, RoomsApi, SocialParticipant, SocialPresence, SocialRoomBinding } from '../src'
+import type { CreatePartyOptions, FeatureMessageMeta, Party, RoomsApi, SocialApi, SocialPerson } from '../src'
 
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vite-plus/test'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, test, vi } from 'vite-plus/test'
 
 import { CHAT_MAX_CHARS, chatFeature, chatText, createParty, defineFeature } from '../src'
 import { createFakeRoomHub, framesOf, member, memoryStorage, partyOf, settle } from './helpers/fake-room'
@@ -297,130 +297,89 @@ describe('names', () => {
 })
 
 describe('@banou/social presence', () => {
-  const participant = (memberId: string, status: SocialParticipant['status'], identity: Partial<NonNullable<SocialParticipant['identity']>> | null): SocialParticipant => ({
-    memberId, status, self: false,
-    identity: identity && { handle: 'h', name: '', displayName: '', avatar: null, ...identity },
-  })
-
-  const fakeSocial = (availability?: string) => {
-    const people = new Map<string, SocialParticipant>()
+  const fakeSocial = () => {
+    const people = new Map<string, SocialPerson>()
     const listeners = new Set<() => void>()
-    const calls: string[] = []
-    let binding: SocialRoomBinding | undefined
-    const { promise: gate, resolve: open } = Promise.withResolvers<void>()
-    const presence: SocialPresence = {
-      of: id => people.get(id) ?? participant(id, 'silent', null),
+    const end = vi.fn()
+    const presence = vi.fn<SocialApi['presence']>(() => ({
+      of: id => ({ person: people.get(id) ?? null }),
       on: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
-      ingest: (from, frame, _at, seq) => { calls.push(`ingest:${from}:${frame}:${typeof seq}`); return true },
-      memberJoined: id => { calls.push(`joined:${id}`) },
-      memberLeft: id => { calls.push(`left:${id}`) },
-      detach: async () => { calls.push('detach') },
+      end,
+    }))
+    const set = (id: string, person: SocialPerson | undefined) => {
+      if (person) people.set(id, person)
+      else people.delete(id)
+      for (const listener of Array.from(listeners)) listener()
     }
-    return {
-      api: {
-        attach: async (given: SocialRoomBinding) => { binding = given; await gate; calls.push('attach'); return presence },
-        ...availability ? { available: async () => availability } : {},
-      },
-      open,
-      calls,
-      binding: () => binding!,
-      set: (id: string, value: SocialParticipant) => { people.set(id, value); for (const listener of Array.from(listeners)) listener() },
-    }
+    return { api: { presence }, end, set }
   }
 
-  test('frames and members seen before presence attached are handed over when it does', async () => {
+  test('it is given the app\'s own room, and a wire that carries its frames as the party\'s', async () => {
     const hub = createFakeRoomHub()
     const social = fakeSocial()
-    const [, b] = await partyOf(hub, ['a', 'b']) as [Party, Party]
-    const c = member(hub, 'c', { social: social.api })
-    await c.join(hub.invite)
+    const rooms = hub.rooms('a')
+    const created = vi.fn(rooms.create)
+    const a = createParty({ rooms: { ...rooms, create: created }, storage: null, social: social.api })
+    await a.create()
     await settle()
-    expect(social.binding()).toMatchObject({ roomId: 'https://app.example/room-1', selfMemberId: 'c' })
+    expect(social.api.presence).toHaveBeenCalledTimes(1)
+    const [room, wire] = social.api.presence.mock.calls[0]!
+    expect(room).toBe(await created.mock.results[0]!.value)
+    expect(JSON.parse(wire.wrap('a frame'))).toEqual({ wt: 1, t: 'social', p: 'a frame' })
+    expect(wire.unwrap(wire.wrap('a frame'))).toBe('a frame')
+    for (const text of ['a frame', '{}', JSON.stringify({ wt: 1, t: 'name', name: 'Ana' })]) expect(wire.unwrap(text)).toBeNull()
 
-    // attach is still pending: a frame arrives, d joins and b leaves
-    const raw = hub.simulateSilentReload('a')
-    await raw.send(JSON.stringify({ wt: 1, t: 'social', p: 'hello-from-a' }))
-    await (await hub.rooms('d').join(hub.invite)).send(JSON.stringify({ wt: 1, t: 'social', p: 'hello-from-d' }))
-    await b.leave()
-    await settle()
-    expect(social.calls).toEqual([])
-
-    social.open()
-    await settle()
-    expect(social.calls).toEqual(['attach', 'joined:a', 'joined:d', 'ingest:a:hello-from-a:number', 'ingest:d:hello-from-d:number'])
-    // there are peers, so they are asked who they are once, rather than waited on
-    expect(framesOf(hub, 'social', 'c').map(entry => entry.frame?.p)).toEqual(['{"t":"social.whois","v":1}'])
-
-    await raw.send(JSON.stringify({ wt: 1, t: 'social', p: 'live' }))
-    hub.disconnect('d')
-    await settle()
-    expect(social.calls.slice(5)).toEqual(['ingest:a:live:number', 'left:d'])
+    expect(social.end).not.toHaveBeenCalled()
+    await a.leave()
+    expect(social.end).toHaveBeenCalledTimes(1)
   })
 
-  test('its own whois is not fed back to it, its other frames are, and what social sends goes out as social frames', async () => {
+  // node reaches no Social, so nobody is proved, and the module's own reading of the room is all there is to see
+  test('the real one fits, through a loader, and reads the party\'s room', async () => {
+    const { social } = await import('@banou/social')
+    expectTypeOf(social).toExtend<SocialApi>()
+    expectTypeOf(async () => (await import('@banou/social')).social).toExtend<CreatePartyOptions['social']>()
+    const presence = vi.spyOn(social, 'presence')
     const hub = createFakeRoomHub()
-    const social = fakeSocial()
-    social.open()
-    await partyOf(hub, ['a'])
-    const b = member(hub, 'b', { social: social.api })
+    const [a] = await partyOf(hub, ['a']) as [Party]
+    const b = member(hub, 'b', { social: async () => social })
     await b.join(hub.invite)
     await settle()
-    expect(framesOf(hub, 'social', 'b')).toHaveLength(1)
-    expect(social.calls.filter(call => call.startsWith('ingest'))).toEqual([])
-
-    await social.binding().send('announce-b')
+    const reading = presence.mock.results[0]!.value as { list: () => { memberId: string }[] }
+    expect(reading.list().map(({ memberId }) => memberId)).toEqual(['a', 'b'])
+    a.setName('Ana')
     await settle()
-    expect(framesOf(hub, 'social', 'b').at(-1)!.frame).toEqual({ wt: 1, t: 'social', p: 'announce-b' })
-    expect(social.calls.filter(call => call.startsWith('ingest'))).toEqual(['ingest:b:announce-b:number'])
+    expect(b.personOf('a')).toBeUndefined()
+    expect(b.nameOf('a')).toBe('Ana')
+    await b.leave()
+    presence.mockRestore()
   })
 
-  test('alone, nobody is asked; a replayed frame is not presence; leaving detaches', async () => {
-    const hub = createFakeRoomHub()
-    const social = fakeSocial('ready')
-    social.open()
-    const a = member(hub, 'a', { social: social.api })
-    await a.create()
-    await settle()
-    expect(social.calls).toEqual(['attach'])
-    expect(framesOf(hub, 'social')).toHaveLength(0)
-
-    hub.replay('a', 'a', JSON.stringify({ wt: 1, t: 'social', p: 'old' }))
-    await settle()
-    expect(social.calls).toEqual(['attach'])
-
-    await a.leave()
-    expect(social.calls).toEqual(['attach', 'detach'])
-    // what social still tries to send after the party is over goes nowhere
-    await social.binding().send('late')
-    expect(framesOf(hub, 'social')).toHaveLength(0)
-  })
-
-  test.for(['unavailable', 'outdated', 'app-not-connected'])('is skipped while social answers %s', async (availability) => {
-    const hub = createFakeRoomHub()
-    const social = fakeSocial(availability)
-    social.open()
-    const a = member(hub, 'a', { social: social.api })
-    await a.create()
-    await settle()
-    expect(social.calls).toEqual([])
-    expect(a.identityOf('a')).toBeUndefined()
-  })
-
-  test('a party left before presence attached detaches it at once', async () => {
+  test('a party left before it loaded starts nothing, and one that cannot load says so and goes on', async () => {
     const hub = createFakeRoomHub()
     const social = fakeSocial()
-    const a = member(hub, 'a', { social: social.api })
+    const { promise, resolve } = Promise.withResolvers<SocialApi>()
+    const a = member(hub, 'a', { social: () => promise })
     await a.create()
     await a.leave()
-    social.open()
+    resolve(social.api)
     await settle()
-    expect(social.calls).toEqual(['attach', 'detach'])
+    expect(social.api.presence).not.toHaveBeenCalled()
+
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const b = member(hub, 'b', { social: async () => { throw new Error('no such chunk') } })
+    b.setName('Bo')
+    await b.create()
+    await settle()
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(b.getState().status).toBe('active')
+    expect(b.nameOf('b')).toBe('Bo')
+    report.mockRestore()
   })
 
-  test('a name resolves friend nickname, then verified display name, then verified name, then what they said', async () => {
+  test('a name is the one Social proved, then what they said, and a change is told', async () => {
     const hub = createFakeRoomHub()
     const social = fakeSocial()
-    social.open()
     const [a] = await partyOf(hub, ['a']) as [Party]
     a.setName('Self-declared')
     const b = member(hub, 'b', { social: social.api })
@@ -429,26 +388,18 @@ describe('@banou/social presence', () => {
     await b.join(hub.invite)
     await settle()
     expect(b.nameOf('a')).toBe('Self-declared')
-    expect(b.identityOf('a')).toBeUndefined()
-
-    // unverified, nothing it claims is shown
-    social.set('a', participant('a', 'unverified', null))
-    expect(b.nameOf('a')).toBe('Self-declared')
+    expect(b.personOf('a')).toBeUndefined()
+    expect(b.roster()[0]).toEqual({ id: 'a', name: 'Self-declared', owner: true, leader: true, self: false })
 
     changed.mockClear()
-    social.set('a', participant('a', 'verified', { name: 'ana', displayName: '  ' }))
+    const person = { name: 'ana', displayName: 'Ana B.', friend: true, picture: 'blob:https://app.example/1' }
+    social.set('a', person)
     expect(changed).toHaveBeenCalledTimes(1)
-    expect(b.nameOf('a')).toBe('ana')
-    social.set('a', participant('a', 'verified', { name: 'ana', displayName: ' Ana B. ', nickname: 'Annie' }))
-    // a nickname is the viewer's own for a friend, and this is not one yet
     expect(b.nameOf('a')).toBe('Ana B.')
-    social.set('a', participant('a', 'friend', { name: 'ana', displayName: 'Ana B.', nickname: ' Annie ' }))
-    expect(b.nameOf('a')).toBe('Annie')
-    social.set('a', participant('a', 'friend', { name: 'ana', displayName: 'Ana B.', nickname: '  ' }))
-    expect(b.nameOf('a')).toBe('Ana B.')
-
-    expect(b.identityOf('a')).toMatchObject({ memberId: 'a', status: 'friend' })
-    expect(b.roster()[0]).toMatchObject({ id: 'a', name: 'Ana B.', identity: { status: 'friend' } })
+    expect(b.personOf('a')).toBe(person)
+    expect(b.roster()[0]).toMatchObject({ id: 'a', name: 'Ana B.', person })
+    social.set('a', undefined)
+    expect(b.nameOf('a')).toBe('Self-declared')
   })
 })
 
@@ -508,6 +459,21 @@ describe('the party a tab comes back to', () => {
     const after = member(hub, 'b', { storage })
     await after.resume()
     expect(after.getState()).toEqual({ status: 'idle' })
+  })
+
+  test('a tab that reloads again while it is coming back still finds its party', async () => {
+    const hub = createFakeRoomHub()
+    await partyOf(hub, ['a'])
+    const storage = memoryStorage({ 'watch-together:invite': hub.invite })
+    const slow = member(hub, 'b', { storage, rooms: () => new Promise<RoomsApi>(() => {}) })
+    void slow.resume()
+    expect(slow.getState().status).toBe('joining')
+    const reloaded = member(hub, 'b', { storage })
+    await reloaded.resume()
+    expect(reloaded.getState()).toMatchObject({ status: 'active', owner: 'a' })
+    // another party of its own is not one to come back to
+    void slow.join('some-other-invite')
+    expect(storage.values.has('watch-together:invite')).toBe(false)
   })
 
   test('a party that ended while the tab was closed resumes to nothing, quietly', async () => {

@@ -18,6 +18,7 @@ export type RoomKnownEventLike =
   | { readonly type: 'message', readonly message: RoomMessageLike, readonly replayed: boolean }
   | { readonly type: 'joined', readonly member: { readonly id: string } }
   | { readonly type: 'left', readonly id: string }
+  | { readonly type: 'rejoined' }
 
 /** What a room hands its listener. The open member keeps a room that gains an event type assignable. */
 export type RoomEventLike = RoomKnownEventLike | { readonly type: string }
@@ -38,8 +39,9 @@ export type RoomLike = {
   readonly self: RoomMemberLike
   /** the owner's member id, `''` while a claimed room's owner has never joined */
   readonly owner: string
+  /** who is connected: the room leaves out a member whose connection is down, though it holds the seat for 20 s */
   members: () => Promise<readonly RoomMemberLike[]>
-  send: (text: string) => Promise<void>
+  send: (text: string) => Promise<unknown>
   remove: (id: string) => Promise<void>
   block: (id: string) => Promise<void>
   on: (listener: (event: RoomEventLike) => void) => Promise<() => void>
@@ -57,44 +59,35 @@ export type RoomsApi = {
 /** The rooms namespace, or a loader for it: `() => import('@fkn/lib/rooms')` keeps it out of the first chunk. */
 export type RoomsLoader = RoomsApi | (() => Promise<RoomsApi>)
 
-/** One room participant as `@banou/social` resolves it. `identity` is null while nothing is verified. */
-export type SocialParticipant = {
-  readonly memberId: string
-  readonly status: 'silent' | 'unverified' | 'verified' | 'friend' | 'rekeyed'
-  readonly identity: {
-    readonly handle: string
-    readonly name: string
-    readonly displayName: string
-    readonly avatar: string | null
-    readonly identicon?: string
-    readonly signKey?: string
-    readonly nickname?: string | null
-  } | null
-  readonly self: boolean
+/** Who `@banou/social` proved a member to be. */
+export type SocialPerson = {
+  /** their Social name */
+  readonly name: string
+  /** what to call them */
+  readonly displayName: string
+  readonly friend: boolean
+  /** a `blob:` URL a later change may revoke, so read it at each draw */
+  readonly picture: string
 }
 
-/** The slice of `@banou/social`'s room presence a party drives. */
+/** The slice of `@banou/social`'s room presence a party reads. */
 export type SocialPresence = {
-  of: (memberId: string) => SocialParticipant
+  of: (memberId: string) => { readonly person: SocialPerson | null }
   on: (listener: () => void) => () => void
-  ingest: (from: string, frame: string, at: number, seq: number) => unknown
-  memberJoined: (memberId: string) => void
-  memberLeft: (memberId: string) => void
-  detach: () => Promise<void>
+  end: () => void
 }
 
-/** What a party hands `@banou/social`: the room's identity and a way to put one opaque frame on the wire. */
-export type SocialRoomBinding = {
-  roomId: string
-  selfMemberId: string
-  send: (frame: string) => void | Promise<void>
+/** `social` of `@banou/social`, as much of it as a party calls. It is handed the app's own room. */
+export type SocialApi = {
+  presence: (
+    // eslint-disable-next-line typescript/no-explicit-any -- Social names its own slice of a room, whose events this package leaves open
+    room: any,
+    wire: { wrap: (frame: string) => string, unwrap: (text: string) => string | null },
+  ) => SocialPresence
 }
 
-/** The slice of `@banou/social` a party calls. Presence is skipped while `available` answers `'unavailable'`, `'outdated'` or `'app-not-connected'`. */
-export type SocialPresenceApi = {
-  attach: (binding: SocialRoomBinding) => Promise<SocialPresence>
-  available?: () => Promise<string>
-}
+/** `social`, or a loader for it: `async () => (await import('@banou/social')).social` keeps it out of the first chunk. */
+export type SocialLoader = SocialApi | (() => Promise<SocialApi>)
 
 /** Where a party keeps the invite to resume and the member's own name. `sessionStorage` fits. */
 export type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
@@ -116,7 +109,7 @@ export type PartyState =
     readonly leaderSeq: number
     readonly isOwner: boolean
     readonly isLeader: boolean
-    /** every connected member id, this one included, sorted */
+    /** every member id, this one and those whose connection just dropped included, sorted */
     readonly members: readonly string[]
   }
   | { readonly status: 'ended', readonly reason: PartyEndReason }
@@ -127,7 +120,8 @@ export type PartyState =
   }
 
 /**
- * Why the leader changed: `'init'` on becoming active, `'handoff'` from the leader itself, `'reclaim'` and
+ * Why the leader changed: `'init'` on becoming active, and again once a dropped connection is back, since what was said
+ * meanwhile was missed; `'handoff'` from the leader itself, `'reclaim'` and
  * `'owner-assign'` from the owner, `'sync'` when a late or reloaded member is told, `'fallback'` when the
  * leader left.
  */
@@ -141,11 +135,11 @@ export type LeaderChange = {
   readonly seq: number
 }
 
-/** Who is in the party. `name` is the resolved display name, `identity` the verified social participant. */
+/** Who is in the party. `name` is the resolved display name, `person` who Social proved them to be. */
 export type PartyMember = {
   readonly id: string
   readonly name?: string
-  readonly identity?: SocialParticipant
+  readonly person?: SocialPerson
   readonly owner: boolean
   readonly leader: boolean
   readonly self: boolean

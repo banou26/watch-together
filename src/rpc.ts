@@ -92,7 +92,7 @@ export type RpcHost = {
   leaderId: () => string | undefined
   memberIds: () => readonly string[]
   /** throws a `WatchTogetherError` when the frame cannot go out at all, rejects when the room refused it */
-  post: (message: WireMessage) => Promise<void>
+  post: (message: WireMessage) => Promise<unknown>
   handshakeTimeoutMs: number
 }
 

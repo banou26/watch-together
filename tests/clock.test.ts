@@ -5,7 +5,7 @@ import type { Party } from '../src'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vite-plus/test'
 
 import { bestSample, clockSample, MAX_USABLE_RTT_MS, toLeaderTime, toLocalTime } from '../src/clock'
-import { createFakeRoomHub, framesOf, member, settle } from './helpers/fake-room'
+import { createFakeRoomHub, framesOf, member, partyOf, settle } from './helpers/fake-room'
 
 describe('the arithmetic', () => {
   test('a sample puts the reply in the middle of the round trip', () => {
@@ -129,7 +129,7 @@ describe('a party timing its leader', () => {
     expect(c.leaderClock()).toBeUndefined()
 
     // b's answers are lost, so c's questions stay open
-    const deliver = hub.drop(entry => entry.frame?.t === 'pong' && entry.from === 'b')
+    const deliver = hub.lose(entry => entry.frame?.t === 'pong' && entry.from === 'b')
     await vi.advanceTimersByTimeAsync(40)
     const question = framesOf(hub, 'ping', 'c').at(-1)!.frame as { n: number, at: number }
 
@@ -194,5 +194,47 @@ describe('a party timing its leader', () => {
     await vi.advanceTimersByTimeAsync(200_000)
     expect(framesOf(hub, 'ping', 'c')).toHaveLength(asked)
     expect(c.leaderClock()).toBeUndefined()
+  })
+
+  // the rooms service takes 10 messages a second from a member, 20 at once, and closes the connection of one it keeps refusing
+  test('a new leader can answer everyone in a large party, now and at every later round', async () => {
+    let turn = 0
+    vi.spyOn(Math, 'random').mockImplementation(() => (turn++ % 14) / 14)
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, Array.from({ length: 15 }, (_, index) => `m${index}`))
+    await parties[0]!.transferLeader('m1')
+    let allowed = 20
+    for (let second = 0; second < 80; second++) {
+      const before = framesOf(hub, 'pong', 'm1').length
+      await vi.advanceTimersByTimeAsync(1_000)
+      allowed = Math.min(20, allowed + 10) - (framesOf(hub, 'pong', 'm1').length - before)
+      expect(allowed, `second ${second}`).toBeGreaterThanOrEqual(0)
+    }
+    expect(parties.filter(party => party.leaderClock())).toHaveLength(14)
+    vi.mocked(Math.random).mockRestore()
+  })
+
+  test('a large party that comes back together does not time its leader all at once', async () => {
+    let turn = 0
+    vi.spyOn(Math, 'random').mockImplementation(() => (turn++ % 14) / 14)
+    const hub = createFakeRoomHub()
+    const ids = Array.from({ length: 15 }, (_, index) => `m${index}`)
+    await partyOf(hub, ids)
+    await vi.advanceTimersByTimeAsync(30_000)
+    for (const id of ids) hub.drop(id)
+    await vi.advanceTimersByTimeAsync(2_000)
+    for (const id of ids) hub.redial(id)
+    const before = framesOf(hub, 'pong', 'm0').length
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(framesOf(hub, 'pong', 'm0').length - before).toBeLessThanOrEqual(20)
+    vi.mocked(Math.random).mockRestore()
+  })
+
+  test('a small party times a new leader at once', async () => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['a', 'b', 'c', 'd', 'e'])
+    await parties[0]!.transferLeader('b')
+    await vi.advanceTimersByTimeAsync(10)
+    expect(parties.filter(party => party.leaderClock())).toHaveLength(4)
   })
 })

@@ -6,7 +6,7 @@ Watch Together core for apps on [FKN rooms](https://docs.fkn.dev/guides/rooms/):
 npm install @banou/watch-together
 ```
 
-`osra` is installed with it. `@fkn/lib` (0.9.82 or later) is an optional peer: this package only names its types, and you hand it the rooms namespace yourself.
+`osra` is installed with it. `@fkn/lib` (0.9.82 or later) is an optional peer: this package only names its types, and you hand it the rooms namespace yourself. You hand it `@banou/social` (0.1.4 or later) the same way, and only for [names and pictures](#names-and-pictures).
 
 ## Quickstart
 
@@ -35,6 +35,8 @@ await party.resume()
 
 A party holds no room until `create`, `join` or `resume`. Everything registered on it (listeners, features, RPC channels) stays from one party to the next.
 
+`resume` does nothing when this tab was in no party. A room whose members have all left opens again for whoever comes back, so a tab that resumes too late is alone in it, as its owner.
+
 ## The leader
 
 The leader is the member the others follow. The room's owner starts as leader.
@@ -47,9 +49,26 @@ await party.reclaimLeader()      // as the owner: take it back
 party.onLeaderChange(({ previousLeaderId, leaderId, reason }) => {})
 ```
 
-A handoff takes effect when the room delivers it, in the room's own order, so every member agrees on who leads even when a handoff and a reclaim cross. When the leader leaves, the lead falls back to the owner, or to the member with the smallest id when the owner is gone too. A member that joins late, or reloads inside the room's 20 second hold, is told who leads by the owner (or by the leader when the owner is away).
+A handoff takes effect when the room delivers it, in the room's own order, so every member agrees on who leads even when a handoff and a reclaim cross. When the leader leaves, the lead falls back to the owner, or to the member with the smallest id when the owner is gone too. A member that joins late, or reloads, is told who leads by the owner (or by the leader when the owner is away).
+
+A dropped connection does not end anything: the room holds a member's seat for 20 seconds, so a host that reloads is still the leader when it is back. A member is gone once the room says it left. One whose connection was down as this member came, or came back, is gone after 35 seconds without a word from it. `onLeaderChange` comes with the reason `init` again when this member's own connection is back, and when a leader that was away as it came is heard again. That is the moment to ask for whatever it missed.
 
 `onOwnerLeave: 'end'` ends the party for everyone when the owner leaves. The default, `'fallback'`, keeps it going.
+
+## Names and pictures
+
+`setName` is what a person calls themselves, and `nameOf` what to call a member. Pass `social` and [FKN Social](https://www.npmjs.com/package/@banou/social) proves who members are, for those who use it:
+
+```ts
+const party = createParty({
+  rooms: () => import('@fkn/lib/rooms'),
+  social: async () => (await import('@banou/social')).social,
+})
+
+party.nameOf(id)     // the name Social proved, else the one they gave
+party.personOf(id)   // { name, displayName, friend, picture }, or undefined
+party.onPresence(() => {})
+```
 
 ## The leader's clock
 
@@ -69,12 +88,11 @@ It is undefined for the leader itself and right after the leader changes, since 
 A feature is what an app builds on a party: broadcasts, calls and state under one name. `defineFeature` describes one and `party.use` adds it.
 
 ```ts
-import type { PlaybackState } from '@banou/watch-together'
+import type { PlaybackLink, PlaybackState } from '@banou/watch-together'
 import { advance, defineFeature, isPlaybackState, linkMedia, toLocalTime } from '@banou/watch-together'
 
-const playback = (video: HTMLVideoElement) =>
-  defineFeature('playback', ({ party, send, onMessage, onLeaderChange, onMemberJoin, onEnd }) => {
-    const link = linkMedia(video)
+const playback = (link: PlaybackLink) =>
+  defineFeature('playback', ({ party, send, onMessage, onLeaderChange, onEnd }) => {
     let own: PlaybackState | undefined     // this player's last report
     let heard: PlaybackState | undefined   // the leader's last state, on this clock
 
@@ -94,17 +112,32 @@ const playback = (video: HTMLVideoElement) =>
       follow()
     }, { leaderOnly: true, ignoreSelf: true })
 
-    // whoever leads says where it is: to a joiner, and when the lead moves
-    const tell = () => { if (party.isLeader() && own) send(advance(own, own.at, Date.now())) }
-    onMemberJoin(tell)
-    onLeaderChange(() => { heard = undefined; tell() })
+    // whoever leads says where it is, when the lead moves and when a member asks; one answer reaches all who asked
+    let asked: ReturnType<typeof setTimeout> | undefined
+    const tell = () => {
+      asked = undefined
+      if (party.isLeader() && own) send(advance(own, own.at, Date.now()))
+    }
+    onMessage((payload) => { if (payload === null) asked ??= setTimeout(tell, 100) }, { ignoreSelf: true })
+    onLeaderChange(({ previousLeaderId, leaderId }) => {
+      if (leaderId !== previousLeaderId) heard = undefined
+      if (party.isLeader()) tell()
+      else send(null)   // this member joined, or was away for a moment: it asks
+    })
     onEnd(() => { heard = undefined })
 
     return { catchUp: () => follow(true) }
   })
 
-const { api, dispose } = party.use(playback(document.querySelector('video')!))
+const link = linkMedia(document.querySelector('video')!)
+const playing = party.use(playback(link))
+
+// when the video goes away
+playing.dispose()
+link.dispose()
 ```
+
+A link can be made before the video is loaded: it says and moves nothing until then. When the browser refuses to start a follower's video with sound, it starts muted.
 
 What a feature gets:
 
@@ -199,7 +232,7 @@ try {
 | `rooms` | required | `@fkn/lib/rooms`, or a loader for it |
 | `storage` | `sessionStorage` | where the invite to resume and the member's name are kept; `null` for nowhere |
 | `sessionKey`, `nameKey` | `watch-together:invite`, `watch-together:name` | the storage keys |
-| `social` | none | `@banou/social`, for verified names and identities |
+| `social` | none | `social` of `@banou/social`, or a loader for it, for the names and pictures it proves |
 | `onOwnerLeave` | `'fallback'` | `'end'` ends the party when the owner leaves |
 | `leaderSyncIntervalMs` | 10,000 | how often the owner and the leader say who leads |
 | `clock` | 5 samples, 400 ms apart, every 60,000 ms, none slower than 4,000 ms | how followers time the leader's clock |

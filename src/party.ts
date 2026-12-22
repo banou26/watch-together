@@ -4,8 +4,8 @@ import type { Feature, FeatureContext, FeatureHandle, FeatureMessageMeta, Featur
 import type { PartyRpc, RpcChannel, RpcChannelOptions } from './rpc.js'
 import type {
   LeaderChange, LeaderChangeReason, PartyEndReason, PartyMember, PartyState, RoomEventLike, RoomKnownEventLike,
-  RoomLike, RoomMessageLike, RoomsApi, RoomsErrorLike, RoomsLoader, SocialParticipant, SocialPresence,
-  SocialPresenceApi, StorageLike,
+  RoomLike, RoomMessageLike, RoomsApi, RoomsErrorLike, RoomsLoader, SocialLoader, SocialPerson, SocialPresence,
+  StorageLike,
 } from './types.js'
 
 import { bestSample, clockSample, MAX_USABLE_RTT_MS } from './clock.js'
@@ -22,14 +22,14 @@ export type CreatePartyOptions = {
   sessionKey?: string
   /** the storage key of the member's name, `'watch-together:name'` by default */
   nameKey?: string
-  /** `@banou/social`, for verified names and identities */
-  social?: SocialPresenceApi
+  /** `social` of `@banou/social`, or a loader for it, for the names and pictures it proves */
+  social?: SocialLoader
   /** what the owner leaving does: `'fallback'`, the default, keeps the party under another leader; `'end'` ends it for everyone */
   onOwnerLeave?: 'fallback' | 'end'
   /**
    * How often the owner and the leader say who leads, for a member that reloaded unnoticed; 10,000 by default.
-   * An owner that reloaded listens for one interval and a quarter (2,000 more at most) before it speaks again,
-   * so every member of a party uses the same value.
+   * An owner that reloaded or lost its connection listens for one interval and a quarter (2,000 more at most) before it
+   * speaks again, so every member of a party uses the same value.
    */
   leaderSyncIntervalMs?: number
   /**
@@ -48,7 +48,10 @@ export type Party = {
   /** Opens a new room and becomes its owner and leader. */
   create: () => Promise<void>
   join: (invite: string) => Promise<void>
-  /** Rejoins the party this tab was in before a reload. Silent when there was none or it is gone. */
+  /**
+   * Rejoins the party this tab was in before a reload. Silent when there was none, or when the room refuses. If everyone
+   * left meanwhile the room opens again, with this member alone in it as its owner.
+   */
   resume: () => Promise<void>
   leave: () => Promise<void>
   /** Clears an ended or failed party from view. */
@@ -74,16 +77,16 @@ export type Party = {
    */
   leaderClock: () => ClockSample | undefined
 
-  /** Everyone in the party, with names and verified identities where known. */
+  /** Everyone in the party, with their names and who Social proved them to be where known. */
   roster: () => PartyMember[]
   name: () => string | undefined
   /** Call yourself this, here and in every party this storage joins. */
   setName: (name: string | undefined) => void
-  /** What a member is called: a friend's nickname, the verified display name or name, then what they called themselves. */
+  /** What a member is called: by Social where it proved who they are, else what they called themselves. */
   nameOf: (id: string) => string | undefined
-  /** The verified social participant for a member, or undefined while there is none. */
-  identityOf: (id: string) => SocialParticipant | undefined
-  /** A name or an identity changed. */
+  /** Who Social proved a member to be, or undefined while it has not. */
+  personOf: (id: string) => SocialPerson | undefined
+  /** A name or a person changed. */
   onPresence: (listener: () => void) => () => void
   /** The invite of the active party. Build a link with `partyLink`. */
   invite: () => string | undefined
@@ -109,19 +112,22 @@ type Session = {
   established: boolean
   /** whether an owner still finding out who leads has taken a leader's word for it yet */
   ownerSynced: boolean
+  /** whether it knew who led before it began to find out, as one does that only lost its connection */
+  knew: boolean
   /** events held until the roster is in, then handled in order */
   queue?: RoomEventLike[]
   off?: () => void
   readonly names: Map<string, string>
   readonly timers: Set<Timer>
+  /** members the room does not list, who may only be reloading: each is gone unless heard before its timer runs out */
+  readonly missing: Map<string, Timer>
+  /** the end of the window in which the owner listens for whoever leads */
+  listening?: Timer
   clock?: ClockSample
   round?: ClockSample[]
   readonly pings: Map<number, number>
   clockTimer?: Timer
   presence?: SocialPresence
-  presenceOff?: () => void
-  /** social frames heard before presence attached */
-  pendingSocial: { from: string, frame: string, at: number, seq: number }[]
 }
 
 type FeatureEntry = {
@@ -133,21 +139,13 @@ type FeatureEntry = {
   readonly leave: Set<(id: string) => void>
 }
 
-const MAX_PENDING_SOCIAL = 64
+// how long the room holds the seat of a member whose connection is down
+const SEAT_HOLD_MS = 20_000
 // how often a member says its name again: one that reloaded inside the room's hold heard no introductions
 const NAME_BEAT_MS = 30_000
-// `@banou/social` answers a whois and never sends one on attach; asking once saves waiting for the peers' next announce
-const SOCIAL_WHOIS_FRAME = '{"t":"social.whois","v":1}'
 // a room message carries about four thirds of its text once sealed, so this keeps a frame under the room's own cap
 const BYTE_CAP_RATIO = 0.72
 const END_REASONS: ReadonlySet<string> = new Set<PartyEndReason>(['left', 'removed', 'blocked', 'ended', 'unavailable'])
-
-const isSocialWhois = (frame: string): boolean => {
-  try {
-    const parsed: unknown = JSON.parse(frame)
-    return typeof parsed === 'object' && parsed !== null && (parsed as { t?: unknown }).t === 'social.whois'
-  } catch { return false }
-}
 
 const defaultStorage = (): StorageLike | undefined => {
   try { return globalThis.sessionStorage } catch { return undefined }
@@ -184,6 +182,10 @@ export const createParty = (options: CreatePartyOptions): Party => {
   const clockIntervalMs = options.clock?.intervalMs ?? 60_000
   const maxUsableRttMs = options.clock?.maxUsableRttMs ?? MAX_USABLE_RTT_MS
   const now = options.clock?.now ?? Date.now
+  // the leader's own beat falls inside one interval, so past that and some slack nobody else leads
+  const listenMs = leaderSyncIntervalMs + Math.min(2_000, Math.ceil(leaderSyncIntervalMs / 4))
+  // an owner can be back at the last moment of its hold, and then listens before it says anything
+  const missingMs = SEAT_HOLD_MS + listenMs + 3_000
 
   let state: PartyState = { status: 'idle' }
   let session: Session | undefined
@@ -228,7 +230,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
   }
 
   // throws when the frame cannot go out at all; the promise rejects when the room refused it
-  const post = (message: WireMessage): Promise<void> => {
+  const post = (message: WireMessage): Promise<unknown> => {
     if (!session) throw createWatchTogetherError('not-active', 'no party is active')
     const text = encodeWireMessage(message)
     const cap = Math.floor(session.room.self.maxMessageBytes * BYTE_CAP_RATIO)
@@ -255,35 +257,28 @@ export const createParty = (options: CreatePartyOptions): Party => {
     handshakeTimeoutMs: options.rpc?.handshakeTimeoutMs ?? 10_000,
   })
 
-  const later = (current: Session, run: () => void, ms: number) => {
+  const later = (current: Session, run: () => void, ms: number): Timer => {
     const timer = setTimeout(() => {
       current.timers.delete(timer)
       if (session === current) run()
     }, ms)
     current.timers.add(timer)
+    return timer
+  }
+  const cancel = (current: Session, timer: Timer | undefined) => {
+    clearTimeout(timer)
+    if (timer) current.timers.delete(timer)
   }
 
-  const verifiedOf = (id: string): SocialParticipant | undefined => {
-    const participant = session?.presence?.of(id)
-    return participant?.identity ? participant : undefined
-  }
-
-  const nameOf = (id: string): string | undefined => {
-    const participant = verifiedOf(id)
-    const identity = participant?.identity
-    if (identity) {
-      if (participant.status === 'friend' && identity.nickname?.trim()) return identity.nickname.trim()
-      if (identity.displayName.trim()) return identity.displayName.trim()
-      if (identity.name) return identity.name
-    }
-    return session?.names.get(id)
-  }
+  const personOf = (id: string): SocialPerson | undefined => session?.presence?.of(id).person ?? undefined
+  const nameOf = (id: string): string | undefined => personOf(id)?.displayName ?? session?.names.get(id)
 
   // One round of round trips to the leader. The round's fastest sample replaces the standing one when it
   // closes, rather than the fastest ever seen, which years of drift could never dislodge.
   const measureClock = (current: Session) => {
     const round: ClockSample[] = []
     current.round = round
+    current.clockTimer = later(current, () => measureClock(current), clockIntervalMs)
     for (let index = 0; index < samples; index++) {
       later(current, () => {
         if (current.round !== round) return
@@ -303,15 +298,29 @@ export const createParty = (options: CreatePartyOptions): Party => {
   }
 
   // the clock is the leader's: a new leader is another machine, so nothing measured against the last one holds
-  const restartClock = (current: Session) => {
-    clearInterval(current.clockTimer)
-    current.clockTimer = undefined
+  const restartClock = (current: Session, delayMs = 0) => {
+    cancel(current, current.clockTimer)
     current.clock = undefined
     current.round = undefined
     current.pings.clear()
     if (current.leaderId === current.room.self.id) return
-    measureClock(current)
-    current.clockTimer = setInterval(() => measureClock(current), clockIntervalMs)
+    if (delayMs) current.clockTimer = later(current, () => measureClock(current), delayMs)
+    else measureClock(current)
+  }
+
+  // For when the whole party times the leader at once. It answers everyone `samples` times, and the room closes the
+  // connection of a member that goes on sending more than 10 messages a second, so a large party takes turns.
+  const turnMs = ({ members }: Session) => Math.random() * Math.max(0, members.size - 5) * 1_000
+
+  const tellLeader = (change: LeaderChange) => {
+    emit(leaderListeners, change)
+    for (const feature of Array.from(features.values())) emit(feature.leader, change)
+  }
+
+  // `init` again, for the features to ask for what they missed
+  const askAgain = (current: Session) => {
+    const { leaderId, leaderSeq } = current
+    tellLeader({ previousLeaderId: leaderId, leaderId, reason: 'init', seq: leaderSeq })
   }
 
   const setLeader = (current: Session, leaderId: string, seq: number, reason: LeaderChangeReason) => {
@@ -319,13 +328,10 @@ export const createParty = (options: CreatePartyOptions): Party => {
     current.leaderSeq = seq
     if (leaderId !== previousLeaderId) {
       current.leaderId = leaderId
-      restartClock(current)
+      restartClock(current, turnMs(current))
     }
     syncState()
-    if (leaderId === previousLeaderId) return
-    const change: LeaderChange = { previousLeaderId, leaderId, reason, seq }
-    emit(leaderListeners, change)
-    for (const feature of Array.from(features.values())) emit(feature.leader, change)
+    if (leaderId !== previousLeaderId) tellLeader({ previousLeaderId, leaderId, reason, seq })
   }
 
   // the owner while it is here, else the smallest member id: every member works out the same one
@@ -336,6 +342,46 @@ export const createParty = (options: CreatePartyOptions): Party => {
     say({ wt: 1, t: 'leader.sync', leaderId: current.leaderId, sinceSeq: current.leaderSeq })
   }
 
+  // An owner that reloaded or lost its connection may have missed a handoff, and nobody else may correct it. So it stops
+  // saying who leads and listens for whoever does. The window has an end because an owner that stayed unsure would take
+  // any member's claim, however late.
+  const listen = (current: Session) => {
+    const { room } = current
+    if (room.self.id !== room.owner) return
+    current.knew ||= current.established
+    current.established = false
+    current.ownerSynced = false
+    cancel(current, current.listening)
+    current.listening = later(current, () => {
+      if (current.established || room.self.id !== room.owner) return
+      current.established = true
+      if (current.ownerSynced) sayLeader(current)
+      // nobody leads, and a member that still believes in someone takes only a newer lead
+      else say({ wt: 1, t: 'leader', to: room.owner })
+    }, listenMs)
+  }
+
+  // The room's list leaves out a member whose connection is down, and nothing is said when it is back. So one that is not
+  // listed is still here until it left, or until it stayed silent for as long as coming back can take.
+  const miss = (current: Session, id: string) => {
+    if (current.missing.has(id)) return
+    current.missing.set(id, later(current, () => onLeft(current, id), missingMs))
+    // 0.0.2 says nothing on coming back, and then for up to a minute. So one that is still silent after its hold is asked
+    // once: every version answers a call to a channel it does not have. One at a time, for the room's limit on messages.
+    later(current, () => {
+      if (current.missing.has(id)) say({ wt: 1, t: 'rpc', to: id, ch: 'watch-together:here', m: { type: 'announce', uuid: 'here' } })
+    }, SEAT_HOLD_MS + 2_000 + current.missing.size * 100)
+  }
+  /** Takes a member off the missing, and says whether it was one. */
+  const found = (current: Session, id: string): boolean => {
+    cancel(current, current.missing.get(id))
+    return current.missing.delete(id)
+  }
+  const ownerAway = ({ room, members, missing }: Session) => !members.has(room.owner) || missing.has(room.owner)
+  // One word at once from a member that came or came back, or whoever misses it here would doubt it for as long as it only
+  // listens. Not a ping: a whole party coming back would have the leader answer everyone at the same moment.
+  const sayHere = () => say(ownName ? { wt: 1, t: 'name', name: ownName } : { wt: 1, t: 'here' })
+
   const detach = (reason: PartyEndReason) => {
     const current = session
     if (!current) return
@@ -343,9 +389,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
     current.off?.()
     for (const timer of current.timers) clearTimeout(timer)
     current.timers.clear()
-    clearInterval(current.clockTimer)
-    current.presenceOff?.()
-    void current.presence?.detach().catch(() => {})
+    current.presence?.end()
     rpc.end()
     if (current.queue) return
     for (const feature of Array.from(features.values())) emit(feature.end, reason)
@@ -378,10 +422,12 @@ export const createParty = (options: CreatePartyOptions): Party => {
     // of whoever says it leads, the latest lead winning: a leader that just handed over may still name itself.
     const discovering = room.self.id === room.owner && !current.established
     const authoritative = from === room.owner
-      || !members.has(room.owner) && members.has(from)
+      || ownerAway(current) && members.has(from)
       || discovering && from === leaderId && members.has(from)
     if (!authoritative || !members.has(leaderId)) return
-    const told = discovering ? current.ownerSynced : current.established
+    // Two leads never start at the same moment. A guest on 0.0.2 that joins while the owner's connection is down makes itself
+    // the leader since 0, which an owner that has led since 0 knows better.
+    const told = discovering ? current.ownerSynced || current.knew && leaderId !== current.leaderId : current.established
     if (sinceSeq < current.leaderSeq || sinceSeq === current.leaderSeq && told) return
     if (discovering) current.ownerSynced = true
     else current.established = true
@@ -390,10 +436,17 @@ export const createParty = (options: CreatePartyOptions): Party => {
 
   const onMessage = (current: Session, { seq, from, at, text }: RoomMessageLike, replayed: boolean) => {
     if (seq > current.lastSeq) current.lastSeq = seq
-    const message = decodeWireMessage(text)
-    if (!message) return
     const selfId = current.room.self.id
     const self = from === selfId
+    if (!replayed && !self) {
+      const back = found(current, from)
+      if (!back && !current.members.has(from)) onJoined(current, from)
+      // What was asked while the leader was away never reached it, and one on 0.0.2 says nothing by itself. In a large
+      // party everyone hears it at the same moment, so they take turns.
+      if (back && from === current.leaderId) later(current, () => askAgain(current), turnMs(current))
+    }
+    const message = decodeWireMessage(text)
+    if (!message) return
     switch (message.t) {
       case 'leader':
         if (!replayed) onLeaderFrame(current, from, message.to, seq)
@@ -402,7 +455,10 @@ export const createParty = (options: CreatePartyOptions): Party => {
         if (!replayed && !self) onLeaderSync(current, from, message.leaderId, message.sinceSeq, seq)
         return
       case 'ping':
-        if (!replayed && !self && current.leaderId === selfId) say({ wt: 1, t: 'pong', n: message.n, at: message.at, leader: now() })
+        if (replayed || self) return
+        if (current.leaderId === selfId) say({ wt: 1, t: 'pong', n: message.n, at: message.at, leader: now() })
+        // a leader never asks: this one reloaded and does not know that it leads, and without the owner nobody else tells it
+        else if (from === current.leaderId && ownerAway(current)) sayLeader(current)
         return
       case 'pong': {
         if (replayed || from !== current.leaderId) return
@@ -421,11 +477,6 @@ export const createParty = (options: CreatePartyOptions): Party => {
         if (current.names.get(from) === message.name) return
         current.names.set(from, message.name)
         emit(presenceListeners)
-        return
-      case 'social':
-        if (replayed || self && isSocialWhois(message.p)) return
-        if (current.presence) current.presence.ingest(from, message.p, at, seq)
-        else if (current.pendingSocial.length < MAX_PENDING_SOCIAL) current.pendingSocial.push({ from, frame: message.p, at, seq })
         return
       case 'rpc':
       case 'rpc.err':
@@ -448,69 +499,81 @@ export const createParty = (options: CreatePartyOptions): Party => {
     const { room, members } = current
     const selfId = room.self.id
     if (id === selfId) return
-    const known = members.has(id)
+    // a missing one that joins had left, and nobody here heard it
+    const known = !found(current, id) && members.has(id)
     members.add(id)
     // whoever speaks for the party tells the joiner who leads: the owner, or the leader when the owner is
     // away or is the one joining
-    if (current.established && (selfId === room.owner || selfId === current.leaderId && (id === room.owner || !members.has(room.owner)))) {
+    if (current.established && (selfId === room.owner || selfId === current.leaderId && (id === room.owner || ownerAway(current)))) {
       sayLeader(current)
     }
     if (ownName) say({ wt: 1, t: 'name', name: ownName })
-    current.presence?.memberJoined(id)
     syncState()
     if (!known) for (const feature of Array.from(features.values())) emit(feature.join, id)
   }
 
   const onLeft = (current: Session, id: string) => {
     const { room, members } = current
+    found(current, id)
     if (!members.delete(id)) return
     current.names.delete(id)
     rpc.peerLeft(id)
-    current.presence?.memberLeft(id)
     if (id === room.owner && options.onOwnerLeave === 'end') {
       void end('owner-left')
       return
     }
-    if (id === current.leaderId) setLeader(current, fallbackLeader(current), Math.max(current.leaderSeq, current.lastSeq), 'fallback')
+    if (id === current.leaderId) {
+      // worked out from what everyone here heard, so it is known and no longer assumed
+      current.established = true
+      setLeader(current, fallbackLeader(current), Math.max(current.leaderSeq, current.lastSeq), 'fallback')
+    }
     syncState()
     for (const feature of Array.from(features.values())) emit(feature.leave, id)
   }
 
+  // What was said while the connection was down is lost: who came is in the room's list, who leads comes with the next beat,
+  // and the features ask for the rest.
+  const onRejoined = async (current: Session) => {
+    const { room, members } = current
+    const before = Array.from(members)
+    const roster = await room.members().catch(() => undefined)
+    if (session !== current) return
+    const listed = new Set(roster?.map(({ id }) => id) ?? before)
+    sayHere()
+    // an event that came with the list has the last word on a member known before
+    for (const id of listed) if (!found(current, id) && !before.includes(id)) onJoined(current, id)
+    for (const id of before) if (id !== room.self.id && !listed.has(id) && members.has(id)) miss(current, id)
+    listen(current)
+    restartClock(current, turnMs(current))
+    askAgain(current)
+  }
+
   const onEvent = (current: Session, raw: RoomEventLike) => {
-    // a room's own `message`, `joined` and `left` events have these shapes; the open member is every other type
+    // a room's own events of these types have these shapes; the open member is every other type
     const event = raw as RoomKnownEventLike
     if (event.type === 'message') onMessage(current, event.message, event.replayed)
     else if (event.type === 'joined') onJoined(current, event.member.id)
     else if (event.type === 'left') onLeft(current, event.id)
+    else if (event.type === 'rejoined') void onRejoined(current)
     // a claim moves the owner, and nothing else here is kept
     else syncState()
   }
 
-  const attachSocial = async (current: Session, social: SocialPresenceApi) => {
-    const { room } = current
-    if (social.available) {
-      const availability = await social.available().catch(() => 'unavailable')
-      if (session !== current) return
-      if (availability === 'unavailable' || availability === 'outdated' || availability === 'app-not-connected') return
-    }
-    const attached = await social.attach({
-      roomId: room.id,
-      selfMemberId: room.self.id,
-      send: frame => { if (session === current) say({ wt: 1, t: 'social', p: frame }) },
+  const attachSocial = async (current: Session, social: SocialLoader) => {
+    const api = typeof social === 'function' ? await social() : social
+    if (session !== current) return
+    current.presence = api.presence(current.room, {
+      wrap: frame => encodeWireMessage({ wt: 1, t: 'social', p: frame }),
+      unwrap: text => {
+        const message = decodeWireMessage(text)
+        return message?.t === 'social' ? message.p : null
+      },
     })
-    if (session !== current) {
-      await attached.detach().catch(() => {})
-      return
-    }
-    current.presence = attached
-    current.presenceOff = attached.on(() => emit(presenceListeners))
-    for (const id of current.members) if (id !== room.self.id) attached.memberJoined(id)
-    for (const buffered of current.pendingSocial.splice(0)) attached.ingest(buffered.from, buffered.frame, buffered.at, buffered.seq)
+    current.presence.on(() => emit(presenceListeners))
     emit(presenceListeners)
-    if (current.members.size > 1) say({ wt: 1, t: 'social', p: SOCIAL_WHOIS_FRAME })
   }
 
-  const attach = async (room: RoomLike, generation: number) => {
+  const attach = async (room: RoomLike, generation: number, created: boolean) => {
     if (generation !== openGeneration) {
       await room.leave().catch(() => {})
       return
@@ -523,11 +586,12 @@ export const createParty = (options: CreatePartyOptions): Party => {
       lastSeq: 0,
       established: false,
       ownerSynced: false,
+      knew: false,
       queue: [],
       names: new Map(),
       timers: new Set(),
+      missing: new Map(),
       pings: new Map(),
-      pendingSocial: [],
     }
     session = current
     write(sessionKey, room.invite)
@@ -554,30 +618,25 @@ export const createParty = (options: CreatePartyOptions): Party => {
     if (session !== current) return
 
     if (roster) current.members = new Set([room.self.id, ...roster.map(member => member.id)])
+    if (room.owner && !current.members.has(room.owner)) {
+      current.members.add(room.owner)
+      miss(current, room.owner)
+    }
     current.leaderId = fallbackLeader(current)
-    // alone, there is nobody to learn the leader from; with others here it is assumed until one of them says
-    current.established = current.members.size === 1
+    // Known where there is nobody to learn it from, else assumed until somebody says. An owner that finds its room empty may
+    // have handed the lead to a member whose connection is down.
+    current.established = created || current.members.size === 1 && room.self.id !== room.owner
     const queued = current.queue ?? []
     current.queue = undefined
     if (ownName) current.names.set(room.self.id, ownName)
 
     setState(activeState(current))
     for (const feature of Array.from(features.values())) emit(feature.active)
-    const change: LeaderChange = { previousLeaderId: current.leaderId, leaderId: current.leaderId, reason: 'init', seq: 0 }
-    emit(leaderListeners, change)
-    for (const feature of Array.from(features.values())) emit(feature.leader, change)
+    tellLeader({ previousLeaderId: current.leaderId, leaderId: current.leaderId, reason: 'init', seq: 0 })
     if (session !== current) return
 
     restartClock(current)
-    // The leader's own beat falls inside one interval, so past that and some slack nobody else leads. The
-    // window has an end because an owner that stayed unsure would take any member's claim, however late.
-    if (!current.established && room.self.id === room.owner) {
-      later(current, () => {
-        if (current.established || room.self.id !== room.owner) return
-        current.established = true
-        sayLeader(current)
-      }, leaderSyncIntervalMs + Math.min(2_000, Math.ceil(leaderSyncIntervalMs / 4)))
-    }
+    if (!current.established) listen(current)
     const beat = (run: () => void, ms: number) => {
       const timer = setInterval(() => { if (session === current) run() }, ms)
       current.timers.add(timer)
@@ -587,8 +646,9 @@ export const createParty = (options: CreatePartyOptions): Party => {
       if (current.established && (room.self.id === room.owner || room.self.id === current.leaderId)) sayLeader(current)
     }, leaderSyncIntervalMs)
     beat(() => { if (ownName) say({ wt: 1, t: 'name', name: ownName }) }, NAME_BEAT_MS)
-    if (ownName) say({ wt: 1, t: 'name', name: ownName })
-    if (options.social) void attachSocial(current, options.social).catch(() => {})
+    if (ownName || !created) sayHere()
+    // without it people keep the names they gave themselves, so a party goes on, but a wrong import must not pass unseen
+    if (options.social) attachSocial(current, options.social).catch(error => console.error('watch-together: Social did not start', error))
 
     for (const event of queued) {
       if (session !== current) return
@@ -600,14 +660,15 @@ export const createParty = (options: CreatePartyOptions): Party => {
     const generation = ++openGeneration
     const previous = session?.room
     detach('left')
-    write(sessionKey, undefined)
+    // a tab that reloads again while it is coming back still has to find its party
+    if (!resuming) write(sessionKey, undefined)
     setState({ status: 'joining', invite: invite ?? '' })
     await previous?.leave().catch(() => {})
     if (generation !== openGeneration) return
     try {
       const api = typeof options.rooms === 'function' ? await options.rooms() : options.rooms
       if (generation !== openGeneration) return
-      await attach(await start(api), generation)
+      await attach(await start(api), generation, invite === undefined)
     } catch (error) {
       if (generation !== openGeneration) return
       const failed = session?.room
@@ -681,11 +742,11 @@ export const createParty = (options: CreatePartyOptions): Party => {
       const { room, leaderId } = session
       return state.members.map(id => {
         const name = nameOf(id)
-        const identity = verifiedOf(id)
+        const person = personOf(id)
         return {
           id,
           ...name !== undefined ? { name } : {},
-          ...identity ? { identity } : {},
+          ...person ? { person } : {},
           owner: id === room.owner,
           leader: id === leaderId,
           self: id === room.self.id,
@@ -704,7 +765,7 @@ export const createParty = (options: CreatePartyOptions): Party => {
       emit(presenceListeners)
     },
     nameOf,
-    identityOf: verifiedOf,
+    personOf,
     onPresence: listener => subscribeTo(presenceListeners, listener),
     invite: () => state.status === 'active' ? state.invite : undefined,
     kick: id => moderate(id, 'remove'),

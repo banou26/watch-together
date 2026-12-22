@@ -7,6 +7,7 @@ import type { FakeRoomHub } from './helpers/fake-room'
 
 import { afterEach, beforeEach, describe, expect, expectTypeOf, test, vi } from 'vite-plus/test'
 
+import { defineFeature } from '../src'
 import { createFakeRoomHub, framesOf, member, partyOf, settle } from './helpers/fake-room'
 
 const changesOf = (party: Party) => {
@@ -214,13 +215,13 @@ describe('a leader that leaves', () => {
     expect([b.leaderId(), c.leaderId()]).toEqual(['b', 'b'])
     expect([b.getState(), c.getState()]).toMatchObject([{ status: 'active', owner: 'a' }, { status: 'active', owner: 'a' }])
 
-    // a joiner assumes the smallest id, and here that is itself; the leader says otherwise
+    // a joiner assumes the owner, who is not listed but may only be reloading; the leader says otherwise
     const joiner = member(hub, 'aa')
     const seen = changesOf(joiner)
     await joiner.join(hub.invite)
     await settle()
     expect(joiner.leaderId()).toBe('b')
-    expect(seen.map(change => [change.leaderId, change.reason])).toEqual([['aa', 'init'], ['b', 'sync']])
+    expect(seen.map(change => [change.leaderId, change.reason])).toEqual([['a', 'init'], ['b', 'sync']])
     expect(framesOf(hub, 'leader.sync', 'c')).toHaveLength(0)
 
     await b.transferLeader('c')
@@ -474,6 +475,389 @@ describe('an owner that reloads unnoticed', () => {
     await b.send(frame({ t: 'leader.sync', leaderId: 'b', sinceSeq: hub.wire.at(-1)!.seq }))
     await settle()
     expect(reloaded.getState()).toMatchObject({ leader: 'a', isLeader: true })
+  })
+})
+
+// The room holds the seat of a member whose connection is down for 20 s. It leaves that member out of its list meanwhile,
+// and tells nobody when it is back.
+describe('a connection that drops', () => {
+  const minutes = (count: number) => vi.advanceTimersByTimeAsync(count * 60_000)
+
+  test('a guest who opens the link while the host reloads follows the host, who goes on leading', async () => {
+    const hub = createFakeRoomHub()
+    await partyOf(hub, ['host'])
+    hub.drop('host')
+    const [guest, other] = [member(hub, 'guest'), member(hub, 'a')]
+    const seen = changesOf(guest)
+    await guest.join(hub.invite)
+    await other.join(hub.invite)
+    await settle()
+    expect(guest.getState()).toMatchObject({ leader: 'host', isLeader: false, members: ['a', 'guest', 'host'] })
+
+    await vi.advanceTimersByTimeAsync(3_000)
+    const host = member(hub, 'host')
+    await host.join(hub.invite)
+    await minutes(2)
+    expect(leaders([host, guest, other])).toEqual(['host', 'host', 'host'])
+    expect(host.isLeader()).toBe(true)
+    // once as it came, and once when the host was heard, which could not answer before
+    expect(seen.map(change => [change.reason, change.leaderId])).toEqual([['init', 'host'], ['init', 'host']])
+    expect(new Set(framesOf(hub, 'leader.sync').map(entry => entry.from))).toEqual(new Set(['host']))
+  })
+
+  // back after 19.9 s it listens for 12.5 s more before it says a word
+  test('a host who is back at the last moment, and has no name to say, is still here', async () => {
+    const hub = createFakeRoomHub()
+    await partyOf(hub, ['host'], { onOwnerLeave: 'end' })
+    hub.drop('host')
+    const guest = member(hub, 'guest', { onOwnerLeave: 'end' })
+    await guest.join(hub.invite)
+    await vi.advanceTimersByTimeAsync(19_900)
+    const host = member(hub, 'host', { onOwnerLeave: 'end' })
+    await host.join(hub.invite)
+    await minutes(2)
+    expect(guest.getState()).toMatchObject({ status: 'active', leader: 'host', members: ['guest', 'host'] })
+  })
+
+  test('a host who never comes back ends the party for that guest too, or leaves it a leader that speaks', async () => {
+    const ending = createFakeRoomHub()
+    await partyOf(ending, ['host'])
+    ending.drop('host')
+    const left = member(ending, 'guest', { onOwnerLeave: 'end' })
+    await left.join(ending.invite)
+    await vi.advanceTimersByTimeAsync(19_000)
+    expect(left.getState().status).toBe('active')
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(left.getState()).toEqual({ status: 'ended', reason: 'owner-left' })
+
+    const going = createFakeRoomHub()
+    await partyOf(going, ['host'])
+    going.drop('host')
+    const [guest, late] = [member(going, 'guest'), member(going, 'late')]
+    await guest.join(going.invite)
+    await vi.advanceTimersByTimeAsync(21_000)
+    expect(guest.getState()).toMatchObject({ isLeader: true, members: ['guest'] })
+    await late.join(going.invite)
+    await settle()
+    expect(late.leaderId()).toBe('guest')
+  })
+
+  test('an owner who left before a guest came is taken off that guest\'s list', async () => {
+    const hub = createFakeRoomHub()
+    const [a] = await partyOf(hub, ['a', 'b', 'c']) as [Party, Party, Party]
+    await a.leave()
+    const joiner = member(hub, 'd')
+    const gone = vi.fn()
+    joiner.use(defineFeature('watch', ({ onMemberLeave }) => { onMemberLeave(gone) }))
+    await joiner.join(hub.invite)
+    await settle()
+    expect(joiner.getState()).toMatchObject({ leader: 'b', members: ['a', 'b', 'c', 'd'] })
+    await minutes(1)
+    expect(joiner.getState()).toMatchObject({ leader: 'b', members: ['b', 'c', 'd'] })
+    expect(gone.mock.calls).toEqual([['a']])
+  })
+
+  test.for([undefined, 'b'])('the service restarts and everyone redials: nobody is lost, led by %s', async (leader) => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['a', 'b', 'c'], { onOwnerLeave: 'end' })
+    if (leader) await parties[0]!.transferLeader(leader)
+    await settle()
+    for (const id of ['a', 'b', 'c']) hub.drop(id)
+    // the first one back sees nobody else in the list
+    for (const id of ['b', 'a', 'c']) {
+      await vi.advanceTimersByTimeAsync(4_000)
+      hub.redial(id)
+    }
+    await minutes(3)
+    expect(parties.map(party => party.getState().status)).toEqual(['active', 'active', 'active'])
+    expect(leaders(parties)).toEqual(Array(3).fill(leader ?? 'a'))
+    expect(parties.map(party => party.roster().length)).toEqual([3, 3, 3])
+  })
+
+  test('a party that ended while a guest was offline, or asleep, ends for the guest as well', async () => {
+    for (const asleep of [false, true]) {
+      const hub = createFakeRoomHub()
+      const [host, guest] = await partyOf(hub, ['host', 'guest'], { onOwnerLeave: 'end' }) as [Party, Party]
+      hub.drop('guest', { asleep })
+      if (asleep) await minutes(10)
+      await host.leave()
+      await vi.advanceTimersByTimeAsync(5_000)
+      hub.redial('guest')
+      await settle()
+      expect(guest.getState()).toMatchObject({ status: 'active', leader: 'host' })
+      await minutes(1)
+      expect(guest.getState()).toEqual({ status: 'ended', reason: 'owner-left' })
+    }
+  })
+
+  test('an owner that missed a handoff learns of it instead of undoing it, and so does a guest', async () => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['a', 'b', 'c', 'd'])
+    const [a, b] = parties as [Party, Party, Party, Party]
+    await a.transferLeader('b')
+    await settle()
+    hub.drop('a')
+    hub.drop('d')
+    await b.transferLeader('c')
+    await vi.advanceTimersByTimeAsync(5_000)
+    hub.redial('a')
+    hub.redial('d')
+    await minutes(1)
+    expect(leaders(parties)).toEqual(['c', 'c', 'c', 'c'])
+    expect(new Set(leaderSeqs(parties)).size).toBe(1)
+  })
+
+  test('an owner whose seat ran out while it slept follows the leader the others fell back to', async () => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['a', 'b', 'c'])
+    const [a] = parties as [Party, Party, Party]
+    hub.drop('a', { asleep: true })
+    await minutes(5)
+    expect(leaders(parties)).toEqual(['a', 'b', 'b'])
+    hub.redial('a')
+    await minutes(1)
+    expect(leaders(parties)).toEqual(['b', 'b', 'b'])
+    await a.reclaimLeader()
+    await settle()
+    expect(leaders(parties)).toEqual(['a', 'a', 'a'])
+  })
+
+  // the one who stayed heard of the handoff, and neither of the two who came back did
+  test('an owner and a leader that reload together leave nobody following someone who does not lead', async () => {
+    const hub = createFakeRoomHub()
+    const [a, , c] = await partyOf(hub, ['a', 'b', 'c']) as [Party, Party, Party]
+    await a.transferLeader('b')
+    await settle()
+    hub.drop('a')
+    hub.drop('b')
+    await vi.advanceTimersByTimeAsync(2_000)
+    const back = [member(hub, 'a'), member(hub, 'b')]
+    for (const party of back) await party.join(hub.invite)
+    await minutes(1)
+    expect(leaders([...back, c])).toEqual(['a', 'a', 'a'])
+    expect(new Set(leaderSeqs([...back, c])).size).toBe(1)
+  })
+
+  test('a leader that leaves while a guest still waits for the owner: all agree on the next one', async () => {
+    const hub = createFakeRoomHub()
+    const [a, b, c] = await partyOf(hub, ['a', 'b', 'c']) as [Party, Party, Party]
+    await a.leave()
+    const joiner = member(hub, 'd')
+    await joiner.join(hub.invite)
+    await settle()
+    await b.leave()
+    await minutes(1)
+    expect(leaders([c, joiner])).toEqual(['c', 'c'])
+    expect(joiner.getState()).toMatchObject({ members: ['c', 'd'] })
+  })
+
+  // each return starts a new window in which a host only listens
+  test.for(['drops', 'reloads'])('a host who %s twice in half a minute is still here for a guest who dropped as well', async (how) => {
+    const hub = createFakeRoomHub()
+    const options = { onOwnerLeave: 'end' } as const
+    const [first, guest] = await partyOf(hub, ['host', 'guest'], options) as [Party, Party]
+    let host = first
+    const back = async () => {
+      if (how === 'drops') return hub.redial('host')
+      host = member(hub, 'host', options)
+      await host.join(hub.invite)
+    }
+    hub.drop('host')
+    hub.drop('guest')
+    await vi.advanceTimersByTimeAsync(2_000)
+    hub.redial('guest')
+    await vi.advanceTimersByTimeAsync(2_000)
+    await back()
+    await vi.advanceTimersByTimeAsync(8_000)
+    hub.drop('host')
+    await vi.advanceTimersByTimeAsync(15_000)
+    await back()
+    await minutes(2)
+    expect([host, guest].map(party => party.getState().status)).toEqual(['active', 'active'])
+    expect(leaders([host, guest])).toEqual(['host', 'host'])
+  })
+
+  // `quiet` is seated and never says a word, so only the room's list and events tell of it
+  test('a large party that hears its leader again does not ask it all at once', async () => {
+    let turn = 0
+    vi.spyOn(Math, 'random').mockImplementation(() => (turn++ % 14) / 14)
+    const hub = createFakeRoomHub()
+    const ids = Array.from({ length: 15 }, (_, index) => `m${index}`)
+    for (const [index, id] of ids.entries()) {
+      const party = member(hub, id)
+      party.use(defineFeature('video', ({ send, onLeaderChange }) => { onLeaderChange(() => { if (!party.isLeader()) send(null) }) }))
+      await (index ? party.join(hub.invite) : party.create())
+      await settle()
+    }
+    for (const id of ids) hub.drop(id)
+    for (const id of ids.slice(1)) hub.redial(id)
+    await vi.advanceTimersByTimeAsync(5_000)
+    const asked = framesOf(hub, 'f').length
+    hub.redial('m0')
+    const perSecond: number[] = []
+    for (let second = 0, before = asked; second < 15; second++) {
+      await vi.advanceTimersByTimeAsync(1_000)
+      const now = framesOf(hub, 'f').length
+      perSecond.push(now - before)
+      before = now
+    }
+    expect(perSecond.reduce((sum, count) => sum + count)).toBe(14)
+    expect(Math.max(...perSecond)).toBeLessThanOrEqual(3)
+    vi.mocked(Math.random).mockRestore()
+  })
+
+  test('coming back takes over who came meanwhile, and whoever joins again is not doubted any more', async () => {
+    const hub = createFakeRoomHub()
+    const [, b] = await partyOf(hub, ['a', 'b']) as [Party, Party]
+    const quiet = await hub.rooms('quiet').join(hub.invite)
+    hub.drop('b')
+    await hub.rooms('d').join(hub.invite)
+    await quiet.leave()
+    hub.redial('b')
+    await settle()
+    expect(b.getState()).toMatchObject({ members: ['a', 'b', 'd', 'quiet'] })
+    await hub.rooms('quiet').join(hub.invite)
+    await minutes(1)
+    expect(b.getState()).toMatchObject({ members: ['a', 'b', 'd', 'quiet'] })
+  })
+
+  test('nobody is doubted when the room does not answer with its list', async () => {
+    const hub = createFakeRoomHub()
+    const rooms = hub.rooms('b')
+    let lists = 0
+    const b = member(hub, 'b', {
+      rooms: {
+        ...rooms,
+        join: async invite => {
+          const room = await rooms.join(invite)
+          return { ...room, self: room.self, owner: room.owner, members: () => lists++ ? Promise.reject(new Error('no')) : room.members() }
+        },
+      },
+    })
+    await partyOf(hub, ['a'])
+    await hub.rooms('quiet').join(hub.invite)
+    await b.join(hub.invite)
+    await settle()
+    hub.drop('b')
+    hub.redial('b')
+    await minutes(1)
+    expect(b.getState()).toMatchObject({ members: ['a', 'b', 'quiet'] })
+  })
+
+  test('an owner that drops again while it listens starts over', async () => {
+    const hub = createFakeRoomHub()
+    await partyOf(hub, ['a'])
+    await hub.rooms('quiet').join(hub.invite)
+    for (const wait of [8_000, 11_000]) {
+      hub.drop('a')
+      hub.redial('a')
+      await vi.advanceTimersByTimeAsync(wait)
+    }
+    expect(framesOf(hub, 'leader', 'a')).toEqual([])
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(framesOf(hub, 'leader', 'a')).toHaveLength(1)
+  })
+
+  test('a host who comes back to an empty room asks before it leads: the guest it made leader was only offline', async () => {
+    const hub = createFakeRoomHub()
+    const [host, guest] = await partyOf(hub, ['host', 'guest'], { onOwnerLeave: 'end' }) as [Party, Party]
+    await host.transferLeader('guest')
+    await settle()
+    hub.drop('guest')
+    hub.drop('host')
+    await vi.advanceTimersByTimeAsync(1_000)
+    const back = member(hub, 'host', { onOwnerLeave: 'end' })
+    await back.join(hub.invite)
+    await vi.advanceTimersByTimeAsync(3_000)
+    hub.redial('guest')
+    await minutes(1)
+    expect(leaders([back, guest])).toEqual(['guest', 'guest'])
+    expect([back.isLeader(), guest.isLeader()]).toEqual([false, true])
+  })
+
+  test.for(['b', 'z'])('without the owner, a leader that reloads is told that it leads: %s', async (leader) => {
+    const hub = createFakeRoomHub()
+    const [a, b, z] = await partyOf(hub, ['a', 'b', 'z']) as [Party, Party, Party]
+    await a.transferLeader(leader)
+    await settle()
+    await a.leave()
+    await settle()
+    hub.drop(leader)
+    await vi.advanceTimersByTimeAsync(2_000)
+    const back = member(hub, leader)
+    await back.join(hub.invite)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(back.isLeader()).toBe(true)
+    expect(leaders([leader === 'b' ? z : b])).toEqual([leader])
+  })
+
+  test('the only member of a room that names no owner leads it', async () => {
+    const hub = createFakeRoomHub()
+    const rooms = hub.rooms('a')
+    const a = member(hub, 'a', { rooms: { ...rooms, join: async invite => ({ ...await rooms.join(invite), owner: '' }) } })
+    await a.join(hub.invite)
+    await settle()
+    expect(a.getState()).toMatchObject({ leader: 'a', isLeader: true, members: ['a'] })
+  })
+
+  test('features hear of a member who was reloading as this one joined, and are asked again once a connection is back', async () => {
+    const hub = createFakeRoomHub()
+    await partyOf(hub, ['a', 'b'])
+    hub.drop('b')
+    const guest = member(hub, 'c')
+    const joined = vi.fn()
+    const led = vi.fn()
+    guest.use(defineFeature('watch', ({ onMemberJoin, onLeaderChange }) => { onMemberJoin(joined); onLeaderChange(led) }))
+    await guest.join(hub.invite)
+    await settle()
+    expect(guest.getState()).toMatchObject({ members: ['a', 'c'] })
+    await (await hub.rooms('b').join(hub.invite)).send('anything it says')
+    await settle()
+    expect(joined.mock.calls).toEqual([['b']])
+    expect(guest.getState()).toMatchObject({ members: ['a', 'b', 'c'] })
+
+    hub.drop('c')
+    await vi.advanceTimersByTimeAsync(3_000)
+    hub.redial('c')
+    await settle()
+    expect(led.mock.calls.map(([change]) => change)).toEqual([
+      { previousLeaderId: 'a', leaderId: 'a', reason: 'init', seq: 0 },
+      { previousLeaderId: 'a', leaderId: 'a', reason: 'init', seq: 0 },
+    ])
+    expect(joined).toHaveBeenCalledTimes(1)
+  })
+
+  test('who joins or leaves while the list is being read again is not undone by that list', async () => {
+    const hub = createFakeRoomHub()
+    const rooms = hub.rooms('c')
+    let slow = Promise.resolve()
+    const c = member(hub, 'c', {
+      rooms: {
+        ...rooms,
+        join: async invite => {
+          const room = await rooms.join(invite)
+          return { ...room, self: room.self, owner: room.owner, members: async () => { const list = await room.members(); await slow; return list } }
+        },
+      },
+    })
+    const [, b] = await partyOf(hub, ['a', 'b']) as [Party, Party]
+    await c.join(hub.invite)
+    await settle()
+
+    const { promise, resolve } = Promise.withResolvers<void>()
+    slow = promise
+    hub.drop('c')
+    hub.redial('c')
+    await settle()
+    await b.leave()
+    // one that never says a word, so only the event tells of it
+    await hub.rooms('d').join(hub.invite)
+    await settle()
+    resolve()
+    await settle()
+    expect(c.getState()).toMatchObject({ members: ['a', 'c', 'd'] })
+    await minutes(1)
+    expect(c.getState()).toMatchObject({ members: ['a', 'c', 'd'] })
   })
 })
 
