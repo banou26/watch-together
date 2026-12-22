@@ -1,6 +1,6 @@
 {
   "name": "@banou/watch-together",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Watch Together core, leader handoff, playback sync, and osra RPC over FKN rooms.",
   "license": "MIT",
   "type": "module",
