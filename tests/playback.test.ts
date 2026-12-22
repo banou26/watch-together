@@ -502,6 +502,139 @@ describe('linkMedia', () => {
     link.dispose()
   })
 
+  test('says and moves nothing until the media is loaded, then says where it is', async () => {
+    vi.useFakeTimers()
+    const loading = Object.assign(media, { readyState: 0, paused: false })
+    const link = linkMedia(loading)
+    const heard = vi.fn()
+    link.onReport(heard)
+    link.apply({ paused: true, time: 100, rate: 1.5, at: Date.now() })
+    expect(link.follow({ paused: true, time: 100, rate: 1.5, at: Date.now() })).toEqual({})
+    loading.dispatchEvent(new Event('ratechange'))
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS * 2)
+    expect(heard).not.toHaveBeenCalled()
+    expect(loading).toMatchObject({ currentTime: 0, playbackRate: 1, paused: false })
+
+    Object.assign(loading, { readyState: 1, currentTime: 30 })
+    loading.dispatchEvent(new Event('loadedmetadata'))
+    expect(heard).toHaveBeenCalledTimes(1)
+    expect(heard).toHaveBeenCalledWith(expect.objectContaining({ paused: false, time: 30, rate: 1 }))
+    expect(link.follow({ paused: false, time: 100, rate: 1, at: Date.now() })).toEqual({ seek: 100 })
+    link.dispose()
+  })
+
+  // shaka does this, and an app that follows on every report of its own player wrote the speed 131,072 times in 200 ms
+  test('leaves the speed alone while an engine holds it at 0 to buffer, and never tells that 0', async () => {
+    vi.useFakeTimers()
+    let buffering = false
+    let speed = 1
+    const writes = vi.fn()
+    Object.defineProperty(media, 'playbackRate', {
+      get: () => buffering ? 0 : speed,
+      set: (value: number) => {
+        writes(value)
+        if (!buffering) speed = value
+        media.dispatchEvent(new Event('ratechange'))
+      },
+    })
+    const buffer = (on: boolean) => { buffering = on; media.dispatchEvent(new Event('ratechange')) }
+    Object.assign(media, { paused: false, currentTime: 100 })
+    const link = linkMedia(media)
+    const heard = vi.fn()
+    const leader = { paused: false, time: 100, rate: 1.5, at: Date.now() }
+    link.onReport(state => { heard(state); link.follow(leader) })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(speed).toBe(1.5)
+    writes.mockClear()
+    heard.mockClear()
+
+    buffer(true)
+    link.apply({ ...leader, rate: 1.25 })
+    expect(link.follow({ ...leader, rate: 1.25 })).toEqual({})
+    media.dispatchEvent(new Event('seeked'))
+    // where it is, twice, and at the speed it will go on with; the heartbeat would only say that it stands still
+    expect(heard.mock.calls.map(([state]) => state.rate)).toEqual([1.5, 1.5])
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_MS * 2)
+    expect(heard).toHaveBeenCalledTimes(2)
+    expect(writes).not.toHaveBeenCalled()
+
+    speed = 1
+    buffer(false)
+    expect(speed).toBe(1.5)
+    link.dispose()
+  })
+
+  test('a start refused for its sound is tried again without, and any other refusal is left alone', async () => {
+    const refusing = (name: string, muted?: boolean) => {
+      const refused = Object.assign(fakeMedia(), muted === undefined ? {} : { muted })
+      refused.play.mockImplementation(async () => { refused.paused = false })
+      refused.play.mockImplementationOnce(async () => { throw Object.assign(new Error('no'), { name }) })
+      return refused
+    }
+    const play = async (refused: ReturnType<typeof refusing>) => {
+      const link = linkMedia(refused)
+      link.follow({ paused: false, time: 0, rate: 1, at: Date.now() })
+      await flush()
+      link.dispose()
+      return { plays: refused.play.mock.calls.length, muted: (refused as LinkableMedia).muted, paused: refused.paused }
+    }
+    expect(await play(refusing('NotAllowedError', false))).toEqual({ plays: 2, muted: true, paused: false })
+    // the leader paused before this one had started
+    expect(await play(refusing('AbortError', false))).toEqual({ plays: 1, muted: false, paused: true })
+    expect(await play(refusing('NotAllowedError', true))).toEqual({ plays: 1, muted: true, paused: true })
+    expect(await play(refusing('NotAllowedError'))).toEqual({ plays: 1, muted: undefined, paused: true })
+    // refused without sound as well: whoever presses play then has to hear it
+    const never = refusing('NotAllowedError', false)
+    never.play.mockImplementation(async () => { throw Object.assign(new Error('no'), { name: 'NotAllowedError' }) })
+    expect(await play(never)).toEqual({ plays: 2, muted: false, paused: true })
+  })
+
+  test('disposed in the middle of a catch-up it leaves the leader\'s speed, and a person\'s own', async () => {
+    vi.useFakeTimers()
+    for (const own of [undefined, 1.75]) {
+      Object.assign(media, { paused: false, currentTime: 100, playbackRate: 1.25 })
+      const link = linkMedia(media)
+      let leader = 100
+      for (let beat = 0; beat < 9; beat++) {
+        if (beat === 2) media.currentTime -= 2
+        link.follow({ paused: false, time: leader, rate: 1.25, at: Date.now() })
+        await vi.advanceTimersByTimeAsync(2_000)
+        leader += 2.5
+        media.currentTime += 2 * media.playbackRate
+      }
+      expect(media.playbackRate, 'catching up').toBeGreaterThan(1.25)
+      if (own) media.playbackRate = own
+      link.dispose()
+      expect(media.playbackRate).toBe(own ?? 1.25)
+      expect(vi.getTimerCount()).toBe(0)
+    }
+  })
+
+  // as shaka does it: 0 to buffer, a speed set meanwhile is kept, and the last one given is back afterwards
+  test('disposed while the engine holds the speed at 0, a catch-up still leaves the leader\'s speed', async () => {
+    vi.useFakeTimers()
+    let holding = false
+    let given = 1.25
+    const engine = Object.defineProperty(Object.assign(fakeMedia(), { paused: false, currentTime: 100 }), 'playbackRate', {
+      get: () => holding ? 0 : given,
+      set: (rate: number) => { given = rate },
+    })
+    const link = linkMedia(engine)
+    let leader = 100
+    for (let beat = 0; beat < 9; beat++) {
+      if (beat === 2) engine.currentTime -= 2
+      link.follow({ paused: false, time: leader, rate: 1.25, at: Date.now() })
+      await vi.advanceTimersByTimeAsync(2_000)
+      leader += 2.5
+      engine.currentTime += 2 * engine.playbackRate
+    }
+    expect(engine.playbackRate, 'catching up').toBeGreaterThan(1.25)
+    holding = true
+    link.dispose()
+    holding = false
+    expect(engine.playbackRate).toBe(1.25)
+  })
+
   test('dispose stops the ears and runs the close it was given', () => {
     const onClose = vi.fn()
     const link = linkMedia(media, { onClose })

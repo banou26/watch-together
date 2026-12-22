@@ -224,6 +224,9 @@ export type LinkableMedia = EventTarget & {
   paused: boolean
   ended?: boolean
   seeking?: boolean
+  muted?: boolean
+  /** 0 until the media is loaded; a player without it counts as loaded */
+  readyState?: number
   duration?: number
   currentTime: number
   playbackRate?: number
@@ -236,13 +239,13 @@ export type LinkableMedia = EventTarget & {
   pause: () => void
 }
 
-/** A player a party can hear and move. */
+/** A player a party can hear and move. Until its media is loaded it says nothing, and `apply` and `follow` do nothing. */
 export type PlaybackLink = {
   /** Make the player match `state` at once. `measured` says `state.at` is on this clock rather than the sender's. */
   apply: (state: PlaybackState, measured?: boolean) => void
   /** Put the player at `time` and change nothing else. */
   seek: (time: number) => void
-  /** Start playback if paused. */
+  /** Start playback if paused; without sound where the browser refuses to start it with sound. */
   play: () => void
   /**
    * Keep the player with a leader whose player is at `state`, `state.at` on this clock, as a follower does
@@ -250,7 +253,7 @@ export type PlaybackLink = {
    * `exact` puts it where the leader is at once.
    */
   follow: (state: PlaybackState, exact?: boolean) => PlaybackCorrection
-  /** Every report the player makes, and one right away; returns the unsubscribe. */
+  /** Every report the player makes, and one right away, or as soon as its media is loaded; returns the unsubscribe. */
   onReport: (listener: (state: PlaybackState) => void) => () => void
   /** Whether the player reached the end, where the browser pauses it on its own: that pause is nobody's. */
   ended: () => boolean
@@ -268,14 +271,7 @@ export type LinkMediaOptions = {
 }
 
 // the player events a change of state rides on; the heartbeat covers drift between them
-const EVENTS = ['play', 'pause', 'seeked', 'ratechange', 'ended'] as const
-
-const stateOf = (media: LinkableMedia): PlaybackState => ({
-  paused: media.paused,
-  time: media.currentTime,
-  rate: media.playbackRate ?? 1,
-  at: Date.now(),
-})
+const EVENTS = ['loadedmetadata', 'play', 'pause', 'seeked', 'ratechange', 'ended'] as const
 
 /**
  * A media as a link: it reports on every event a person can cause and every `heartbeatMs` while playing,
@@ -283,30 +279,56 @@ const stateOf = (media: LinkableMedia): PlaybackState => ({
  */
 export const linkMedia = (media: LinkableMedia, options: LinkMediaOptions = {}): PlaybackLink => {
   const listeners = new Set<(state: PlaybackState) => void>()
-  const report = () => { const state = stateOf(media); for (const listener of Array.from(listeners)) listener(state) }
+  // An engine may hold the speed at 0 while it buffers, and put it back at 0 when anything else is written. So a 0 is
+  // never told, which leaves the speed the player had, and never overwritten.
+  let rate = 1
+  const read = (): PlaybackState => {
+    rate = media.playbackRate || rate
+    return { paused: media.paused, time: media.currentTime, rate, at: Date.now() }
+  }
+  const report = () => {
+    if (media.readyState === 0) return
+    const state = read()
+    for (const listener of Array.from(listeners)) listener(state)
+  }
   for (const event of EVENTS) media.addEventListener(event, report)
-  const heartbeat = setInterval(() => { if (!media.paused) report() }, options.heartbeatMs ?? HEARTBEAT_MS)
-  const start = () => { (typeof media.autoplay === 'function' ? media.autoplay() : media.play()).catch(() => {}) }
+  const heartbeat = setInterval(() => { if (!media.paused && media.playbackRate !== 0) report() }, options.heartbeatMs ?? HEARTBEAT_MS)
+  const start = () => {
+    if (typeof media.autoplay === 'function') return void media.autoplay().catch(() => {})
+    media.play().catch((error: unknown) => {
+      // The browser wants a click before sound. Any other refusal, like a pause that came first, is not about sound.
+      if ((error as Error | undefined)?.name !== 'NotAllowedError' || media.muted !== false) return
+      media.muted = true
+      media.play().catch(() => { media.muted = false })
+    })
+  }
   const move = (correction: PlaybackCorrection) => {
+    if (media.playbackRate === 0) delete correction.rate
     if (correction.seek !== undefined) media.currentTime = correction.seek
     if (correction.rate !== undefined) media.playbackRate = correction.rate
     if (correction.pause) media.pause()
     if (correction.play) start()
   }
   let following: Follow | undefined
-  // a catch-up ends on time whether or not anything is applied by then
+  // a catch-up ends on time whether or not anything is applied by then, and with the link
   let caughtUp: ReturnType<typeof setTimeout> | undefined
+  let endCatchUp = () => {}
   return {
-    apply: (wanted, measured) => { move(playbackCorrection(stateOf(media), wanted, Date.now(), measured, options.tuning)) },
+    apply: (wanted, measured) => {
+      if (media.readyState !== 0) move(playbackCorrection(read(), wanted, Date.now(), measured, options.tuning))
+    },
     seek: time => { media.currentTime = time },
     play: () => { if (media.paused) start() },
     follow: (wanted, exact) => {
+      if (media.readyState === 0) return {}
       const now = Date.now()
-      const { correction, follow } = followCorrection(following, { ...stateOf(media), seeking: media.seeking }, wanted, now, exact, options.tuning)
+      const { correction, follow } = followCorrection(following, { ...read(), seeking: media.seeking }, wanted, now, exact, options.tuning)
       following = follow
       clearTimeout(caughtUp)
       const { catchUp } = follow
-      if (catchUp) caughtUp = setTimeout(() => { if (sameRate(media.playbackRate ?? 1, catchUp.rate)) media.playbackRate = wanted.rate }, catchUp.until - now)
+      // an engine that holds the speed at 0 to buffer goes back to the last one it was given
+      endCatchUp = () => { if (catchUp && (media.playbackRate === 0 || sameRate(media.playbackRate ?? 1, catchUp.rate))) media.playbackRate = wanted.rate }
+      if (catchUp) caughtUp = setTimeout(endCatchUp, catchUp.until - now)
       // play() on an ended player starts it over from 0: it follows the leader only somewhere else
       if (media.ended && correction.seek === undefined) return {}
       move(correction)
@@ -320,6 +342,7 @@ export const linkMedia = (media: LinkableMedia, options: LinkMediaOptions = {}):
       for (const event of EVENTS) media.removeEventListener(event, report)
       clearInterval(heartbeat)
       clearTimeout(caughtUp)
+      endCatchUp()
       listeners.clear()
       options.onClose?.()
     },
