@@ -3,9 +3,8 @@ import type { Party } from '../src'
 import type { FakeRoomHub } from './helpers/fake-room'
 
 import { afterEach, beforeEach, expect, test, vi } from 'vite-plus/test'
-import { createParty, defineFeature as defineOldFeature } from 'watch-together-old'
+import { createParty } from 'watch-together-old'
 
-import { defineFeature } from '../src'
 import { createFakeRoomHub, member, settle } from './helpers/fake-room'
 
 const options = { onOwnerLeave: 'end' } as const
@@ -75,29 +74,6 @@ test('an old guest is not given up when it comes back after the host', async () 
   await seconds(120)
   expect(host.getState()).toMatchObject({ members: ['guest', 'host'] })
   expect(lists).not.toContain('host')
-})
-
-// people copy the invite in the installed app and open it on the website
-test('a guest that came while an old host was away asks again once the host is heard', async () => {
-  const hub = createFakeRoomHub()
-  const host = old(hub, 'host')
-  host.use(defineOldFeature('video', ({ party, send, onMessage }) => {
-    onMessage((payload) => { if (payload === null && party.isLeader()) send('the video') })
-  }))
-  await host.create()
-  const guest = member(hub, 'guest', options)
-  const heard: unknown[] = []
-  guest.use(defineFeature('video', ({ party, send, onMessage, onLeaderChange }) => {
-    onMessage((payload) => heard.push(payload), { leaderOnly: true })
-    onLeaderChange(() => { if (!party.isLeader()) send(null) })
-  }))
-  hub.drop('host')
-  await guest.join(hub.invite)
-  await seconds(5)
-  expect(heard).toEqual([])
-  hub.redial('host')
-  await seconds(12)
-  expect(heard).toEqual(['the video'])
 })
 
 // a browser may run the timers of a hidden, silent tab once a minute, and what the tab hears is handled at once

@@ -18,7 +18,9 @@ export type RoomKnownEventLike =
   | { readonly type: 'message', readonly message: RoomMessageLike, readonly replayed: boolean }
   | { readonly type: 'joined', readonly member: { readonly id: string } }
   | { readonly type: 'left', readonly id: string }
-  | { readonly type: 'rejoined' }
+  | { readonly type: 'claim' }
+  /** `seq` is the room's highest so far, lower than one heard before when the room ended meanwhile and began again */
+  | { readonly type: 'rejoined', readonly seq?: number }
 
 /** What a room hands its listener. The open member keeps a room that gains an event type assignable. */
 export type RoomEventLike = RoomKnownEventLike | { readonly type: string }
@@ -37,13 +39,18 @@ export type RoomLike = {
   readonly id: string
   readonly invite: string
   readonly self: RoomMemberLike
-  /** the owner's member id, `''` while a claimed room's owner has never joined */
+  /**
+   * the owner's member id, `''` while a claimed room's owner has never joined. After a `rejoined` it may be another: a room
+   * ends once everyone has been away for 20 s, and belongs to whoever opens it again. `@fkn/lib` before 0.9.105 kept the old one.
+   */
   readonly owner: string
-  /** who is connected: the room leaves out a member whose connection is down, though it holds the seat for 20 s */
+  /** who has a seat, which a member whose connection is down keeps for 20 s */
   members: () => Promise<readonly RoomMemberLike[]>
   send: (text: string) => Promise<unknown>
   remove: (id: string) => Promise<void>
   block: (id: string) => Promise<void>
+  /** without it, `kick` and `ban` work for nobody but whoever opened the room again, once everyone had been away */
+  grant?: (id: string, permission: 'remove' | 'block') => Promise<void>
   on: (listener: (event: RoomEventLike) => void) => Promise<() => void>
   leave: () => Promise<void>
   readonly closed: Promise<RoomEndLike>
@@ -103,6 +110,7 @@ export type PartyState =
     readonly invite: string
     readonly roomId: string
     readonly self: string
+    /** whose party it is, which a room that ended and was opened again by somebody else does not change */
     readonly owner: string
     readonly leader: string
     /** the room `seq` the leader was last set at */

@@ -260,7 +260,7 @@ describe('a leader that leaves', () => {
 })
 
 describe('a member that was not there for a handoff', () => {
-  test('a late joiner is told by the owner', async () => {
+  test('a late joiner is told by the owner, and by the leader too', async () => {
     const hub = createFakeRoomHub()
     const [a, b] = await partyOf(hub, ['a', 'b']) as [Party, Party]
     await a.transferLeader('b')
@@ -276,8 +276,8 @@ describe('a member that was not there for a handoff', () => {
       { previousLeaderId: 'a', leaderId: 'a', reason: 'init', seq: 0 },
       { previousLeaderId: 'a', leaderId: 'b', reason: 'sync', seq: handoff },
     ])
-    // the owner speaks while it is here; the leader stays quiet
-    expect(framesOf(hub, 'leader.sync', 'b')).toHaveLength(0)
+    // the leader cannot tell whether the owner's connection is up, so it speaks as well
+    expect(framesOf(hub, 'leader.sync').map(entry => [entry.from, entry.frame!.leaderId])).toEqual([['a', 'a'], ['a', 'b'], ['b', 'b']])
     expect(b.leaderId()).toBe('b')
   })
 
@@ -369,7 +369,7 @@ describe('an owner that reloads unnoticed', () => {
     expect(framesOf(hub, 'leader.sync', 'a')).toHaveLength(before)
     await vi.advanceTimersByTimeAsync(100)
     expect(framesOf(hub, 'leader.sync', 'a').slice(before).map(entry => entry.frame)).toEqual([
-      { wt: 1, t: 'leader.sync', leaderId: 'b', sinceSeq: handoff },
+      { wt: 1, t: 'leader.sync', leaderId: 'b', sinceSeq: handoff, owner: 'a' },
     ])
     expect(leaderSeqs([reloaded, b, c])).toEqual([handoff, handoff, handoff])
   })
@@ -500,8 +500,7 @@ describe('a connection that drops', () => {
     await minutes(2)
     expect(leaders([host, guest, other])).toEqual(['host', 'host', 'host'])
     expect(host.isLeader()).toBe(true)
-    // once as it came, and once when the host was heard, which could not answer before
-    expect(seen.map(change => [change.reason, change.leaderId])).toEqual([['init', 'host'], ['init', 'host']])
+    expect(seen.map(change => [change.reason, change.leaderId])).toEqual([['init', 'host']])
     expect(new Set(framesOf(hub, 'leader.sync').map(entry => entry.from))).toEqual(new Set(['host']))
   })
 
@@ -692,34 +691,6 @@ describe('a connection that drops', () => {
     expect(leaders([host, guest])).toEqual(['host', 'host'])
   })
 
-  test('a large party that hears its leader again does not ask it all at once', async () => {
-    let turn = 0
-    vi.spyOn(Math, 'random').mockImplementation(() => (turn++ % 14) / 14)
-    const hub = createFakeRoomHub()
-    const ids = Array.from({ length: 15 }, (_, index) => `m${index}`)
-    for (const [index, id] of ids.entries()) {
-      const party = member(hub, id)
-      party.use(defineFeature('video', ({ send, onLeaderChange }) => { onLeaderChange(() => { if (!party.isLeader()) send(null) }) }))
-      await (index ? party.join(hub.invite) : party.create())
-      await settle()
-    }
-    for (const id of ids) hub.drop(id)
-    for (const id of ids.slice(1)) hub.redial(id)
-    await vi.advanceTimersByTimeAsync(5_000)
-    const asked = framesOf(hub, 'f').length
-    hub.redial('m0')
-    const perSecond: number[] = []
-    for (let second = 0, before = asked; second < 15; second++) {
-      await vi.advanceTimersByTimeAsync(1_000)
-      const now = framesOf(hub, 'f').length
-      perSecond.push(now - before)
-      before = now
-    }
-    expect(perSecond.reduce((sum, count) => sum + count)).toBe(14)
-    expect(Math.max(...perSecond)).toBeLessThanOrEqual(3)
-    vi.mocked(Math.random).mockRestore()
-  })
-
   test('coming back takes over who came meanwhile, and whoever joins again is not doubted any more', async () => {
     const hub = createFakeRoomHub()
     const [, b] = await partyOf(hub, ['a', 'b']) as [Party, Party]
@@ -814,7 +785,7 @@ describe('a connection that drops', () => {
     expect(a.getState()).toMatchObject({ leader: 'a', isLeader: true, members: ['a'] })
   })
 
-  test('features hear of a member who was reloading as this one joined, and are asked again once a connection is back', async () => {
+  test('features know of a member who was reloading as this one joined, and are asked again once a connection is back', async () => {
     const hub = createFakeRoomHub()
     await partyOf(hub, ['a', 'b'])
     hub.drop('b')
@@ -824,10 +795,9 @@ describe('a connection that drops', () => {
     guest.use(defineFeature('watch', ({ onMemberJoin, onLeaderChange }) => { onMemberJoin(joined); onLeaderChange(led) }))
     await guest.join(hub.invite)
     await settle()
-    expect(guest.getState()).toMatchObject({ members: ['a', 'c'] })
+    expect(guest.getState()).toMatchObject({ members: ['a', 'b', 'c'] })
     await (await hub.rooms('b').join(hub.invite)).send('anything it says')
     await settle()
-    expect(joined.mock.calls).toEqual([['b']])
     expect(guest.getState()).toMatchObject({ members: ['a', 'b', 'c'] })
 
     hub.drop('c')
@@ -838,7 +808,7 @@ describe('a connection that drops', () => {
       { previousLeaderId: 'a', leaderId: 'a', reason: 'init', seq: 0 },
       { previousLeaderId: 'a', leaderId: 'a', reason: 'init', seq: 0 },
     ])
-    expect(joined).toHaveBeenCalledTimes(1)
+    expect(joined).not.toHaveBeenCalled()
   })
 
   test('who joins or leaves while the list is being read again is not undone by that list', async () => {

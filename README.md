@@ -6,7 +6,7 @@ Watch Together core for apps on [FKN rooms](https://docs.fkn.dev/guides/rooms/):
 npm install @banou/watch-together
 ```
 
-`osra` is installed with it. `@fkn/lib` (0.9.82 or later) is an optional peer: this package only names its types, and you hand it the rooms namespace yourself. You hand it `@banou/social` (0.1.4 or later) the same way, and only for [names and pictures](#names-and-pictures).
+`osra` is installed with it. `@fkn/lib` (0.9.82 or later, better 0.9.105) is an optional peer: this package only names its types, and you hand it the rooms namespace yourself. You hand it `@banou/social` (0.1.4 or later) the same way, and only for [names and pictures](#names-and-pictures).
 
 ## Quickstart
 
@@ -51,9 +51,11 @@ party.onLeaderChange(({ previousLeaderId, leaderId, reason }) => {})
 
 A handoff takes effect when the room delivers it, in the room's own order, so every member agrees on who leads even when a handoff and a reclaim cross. When the leader leaves, the lead falls back to the owner, or to the member with the smallest id when the owner is gone too. A member that joins late, or reloads, is told who leads by the owner (or by the leader when the owner is away).
 
-A dropped connection does not end anything: the room holds a member's seat for 20 seconds, so a host that reloads is still the leader when it is back. A member is gone once the room says it left. One whose connection was down as this member came, or came back, is gone after 35 seconds without a word from it. `onLeaderChange` comes with the reason `init` again when this member's own connection is back, and when a leader that was away as it came is heard again. That is the moment to ask for whatever it missed.
+A dropped connection does not end anything: the room holds a member's seat for 20 seconds, so a host that reloads is still the leader when it is back. `onLeaderChange` comes with the reason `init` again when this member's own connection is back. Nobody heard it meanwhile, and it heard nobody: a leader then tells again where it is, and everyone else asks.
 
 `onOwnerLeave: 'end'` ends the party for everyone when the owner leaves. The default, `'fallback'`, keeps it going.
+
+A room ends once everyone has been away for 20 seconds, as when two people lock their phones for a break. Whoever is back first opens it again, and the room calls that one its owner. The party stays its owner's all the same: `ownerId()`, `isOwner()` and `onOwnerLeave` go by the member whose party it was, who has 30 seconds to come back too. Newcomers are told so, and the owner can still `kick` and `ban`, both of which take `@fkn/lib` 0.9.105 or later.
 
 ## Names and pictures
 

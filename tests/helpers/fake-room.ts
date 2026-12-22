@@ -1,7 +1,8 @@
 // One room as the rooms service runs it, for tests: a single seq order shared by every member, a sender that
 // cannot be forged, a member's own messages handed back to it, joined and left events, removal, blocks, a
-// size cap, and the hold: a member whose connection is down keeps its seat for 20 s, is left out of the list
-// meanwhile, and nobody is told that it is back.
+// size cap, and the hold: a member whose connection is down keeps its seat for 20 s, stays in the list meanwhile,
+// and nobody is told that it is back. A room nobody is seated in ends: whoever comes next owns a new one, numbered
+// from 1 again. A restart of the service cuts everyone at once and holds no seat, so each is announced as it returns.
 import type { RoomEventLike, RoomLike, RoomsApi } from '../../src/types'
 
 import { createParty } from '../../src'
@@ -13,11 +14,16 @@ export type FakeRoomHubOptions = {
   maxMessageBytes?: number
   /** milliseconds between a send and its delivery; 0, the default, delivers in a microtask */
   latencyMs?: number
+  /** whether a member that comes back reads who owns the room by then, as from `@fkn/lib` 0.9.105 on; true by default */
+  tellsOwner?: boolean
+  /** whether more than 20 messages at once from a member, or 200 from all, are refused; true by default */
+  limited?: boolean
 }
 
 type Connection = {
   readonly id: string
-  /** the owner as this member was last told: at its join, then by a claim */
+  budget: Budget
+  /** the owner as this member was last told: at its join, on coming back (`tellsOwner`), or by a claim */
   owner: string
   alive: boolean
   /** set while the connection is down, until its seat is released */
@@ -30,19 +36,43 @@ type Connection = {
 
 const HOLD_MS = 20_000
 
+type Budget = { left: number, at: number }
+
+/** Takes one message out of a budget of `atOnce` that refills at half of that a second, or says that there is none left. */
+const take = (budget: Budget, atOnce: number): boolean => {
+  budget.left = Math.min(atOnce, budget.left + (Date.now() - budget.at) / 1_000 * atOnce / 2)
+  budget.at = Date.now()
+  if (budget.left < 1) return false
+  budget.left -= 1
+  return true
+}
+// for one member, and for the whole room
+const MEMBER_AT_ONCE = 20
+const ROOM_AT_ONCE = 200
+
 const roomsError = (code: string, message = code) => Object.assign(new Error(`rooms: ${message}`), { code })
 
 export const INVITE = `${'k'.repeat(43)}.https://app.example/room-1`
 
-export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0 }: FakeRoomHubOptions = {}) => {
+export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0, tellsOwner = true, limited = true }: FakeRoomHubOptions = {}) => {
   const seats = new Map<string, Connection>()
   const dropped = new Map<string, Connection>()
   const blocked = new Set<string>()
   const wire: WireEntry[] = []
   const drops = new Set<(entry: WireEntry) => boolean>()
   const refusals = new Set<(from: string, text: string) => boolean>()
+  const tooFast = new Map<string, number>()
+  const roomBudget: Budget = { left: ROOM_AT_ONCE, at: Date.now() }
+  let open = false
   let owner = ''
   let seq = 0
+
+  const openFor = (id: string) => {
+    if (open) return
+    open = true
+    owner = id
+    seq = 0
+  }
 
   // one event reaches every member before the next one starts, whoever sends while it is being delivered
   const dispatch = (deliver: () => void) => {
@@ -62,7 +92,12 @@ export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0 }: 
     connection.hold = undefined
     seats.delete(connection.id)
     broadcast({ type: 'left', id: connection.id, reason } as RoomEventLike)
-    if (!seats.size) owner = ''
+    // what it was granted goes with the seat
+    Object.assign(connection.self.permissions, { remove: false, block: false })
+    if (!seats.size) {
+      open = false
+      owner = ''
+    }
     return true
   }
 
@@ -92,9 +127,10 @@ export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0 }: 
       previous.listeners.clear()
     }
     const { promise: closed, resolve } = Promise.withResolvers<{ reason: string }>()
-    if (!seats.size) owner = id
+    openFor(id)
     const connection: Connection = {
       id,
+      budget: previous?.budget ?? { left: MEMBER_AT_ONCE, at: Date.now() },
       owner,
       alive: true,
       listeners: new Set(),
@@ -105,13 +141,15 @@ export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0 }: 
         invite: INVITE,
         get self() { return connection.self },
         get owner() { return connection.owner },
-        members: async () => Array.from(seats.values()).filter(seat => !seat.hold).map(seat => ({ ...seat.self })),
+        members: async () => Array.from(seats.values()).map(seat => ({ ...seat.self })),
         send: async text => {
           if (!connection.alive) throw roomsError('closed', 'the room has ended')
           if (connection.hold || seats.get(id) !== connection) throw roomsError('unavailable', 'rooms are unavailable')
           const bytes = new TextEncoder().encode(text).length
           if (Math.ceil(bytes * 4 / 3) + 40 > connection.self.maxMessageBytes) throw roomsError('too-large', 'the message is too large')
-          if (Array.from(refusals).some(refuse => refuse(id, text))) throw roomsError('rate-limited', 'sending too fast')
+          const refused = limited && !(take(connection.budget, MEMBER_AT_ONCE) && take(roomBudget, ROOM_AT_ONCE))
+          if (refused) tooFast.set(id, (tooFast.get(id) ?? 0) + 1)
+          if (refused || Array.from(refusals).some(refuse => refuse(id, text))) throw roomsError('rate-limited', 'sending too fast')
           let frame: WireEntry['frame']
           try { frame = JSON.parse(text) } catch {}
           const entry: WireEntry = { seq: ++seq, from: id, text, frame }
@@ -121,6 +159,13 @@ export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0 }: 
         },
         remove: async target => moderate(connection, target, 'remove'),
         block: async target => moderate(connection, target, 'block'),
+        grant: async (target, permission) => {
+          if (id !== owner) throw roomsError('denied')
+          const granted = seats.get(target)
+          if (!granted) throw roomsError('not-found')
+          granted.self.permissions[permission] = true
+          broadcast({ type: 'permissions', id: target, permissions: { ...granted.self.permissions } } as RoomEventLike)
+        },
         on: async listener => {
           if (connection.alive) connection.listeners.add(listener)
           return () => { connection.listeners.delete(listener) }
@@ -138,6 +183,8 @@ export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0 }: 
     invite: INVITE,
     /** every message the room took, in seq order, dropped ones included */
     wire,
+    /** the members the room refused because they, or all together, sent too fast, and how often */
+    tooFast,
     owner: () => owner,
     memberIds: () => Array.from(seats.keys()),
     /** the rooms api of one tab: `create` and `join` seat `id`, and a second join of a seated id is a reload inside the hold */
@@ -172,11 +219,21 @@ export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0 }: 
       clearTimeout(connection.hold)
       connection.hold = undefined
       if (!seats.has(id)) {
-        if (!seats.size) owner = id
+        openFor(id)
+        connection.budget = { left: MEMBER_AT_ONCE, at: Date.now() }
         seats.set(id, connection)
         broadcast({ type: 'joined', member: { ...connection.self } } as RoomEventLike, id)
       }
+      if (tellsOwner) connection.owner = owner
       for (const listener of Array.from(connection.listeners)) listener({ type: 'rejoined', seq } as RoomEventLike)
+    },
+    /** The service restarts: every connection is cut at once, no seat is held, and the room itself lives on. */
+    restart: () => {
+      for (const connection of Array.from(seats.values())) {
+        if (connection.hold) continue
+        seats.delete(connection.id)
+        dropped.set(connection.id, connection)
+      }
     },
     /** The seat is released as if the tab closed past the hold. */
     disconnect: (id: string) => {

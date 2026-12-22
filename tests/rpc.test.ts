@@ -407,7 +407,8 @@ describe('what a call can carry', () => {
       twice: async fn => await fn(await fn(3)),
       count: async function* (to) { for (let index = 1; index <= to; index++) yield index },
     }
-    const hub = createFakeRoomHub()
+    // all at once, which is more than a room takes from one member
+    const hub = createFakeRoomHub({ limited: false })
     const [a, b] = await partyOf(hub, ['a', 'b']) as [Party, Party]
     const channel = a.rpc.channel<Rich>('rich', rich)
     b.rpc.channel<Rich>('rich', rich)
