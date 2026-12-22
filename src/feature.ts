@@ -8,7 +8,7 @@ export type FeatureMessageMeta = {
   readonly self: boolean
   /** the room said it again from its mailbox */
   readonly replayed: boolean
-  /** the room's total order: every member hears the same messages in the same order */
+  /** the room's total order: every member hears the same messages in the same order. It starts at 1 again with a room opened again */
   readonly seq: number
   readonly at: number
 }

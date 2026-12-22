@@ -7,7 +7,7 @@ export const CHAT_MAX_CHARS = 500
 /** How many lines a member keeps by default. The room keeps none: a joiner sees what is said from then on. */
 export const DEFAULT_CHAT_KEEP = 200
 
-/** One line of the party's chat. `seq` is the room's, so every member orders the lines the same way. */
+/** One line of the party's chat. `seq` grows from line to line, also once the room was opened again and counts from 1. */
 export type ChatLine = {
   readonly seq: number
   readonly from: string
@@ -55,6 +55,7 @@ export const chatFeature = ({ keep = DEFAULT_CHAT_KEEP, maxChars = CHAT_MAX_CHAR
     const lines: ChatLine[] = []
     const listeners = new Set<() => void>()
     const changed = () => { for (const listener of Array.from(listeners)) listener() }
+    let last = 0
     const clear = () => {
       lines.length = 0
       changed()
@@ -64,7 +65,8 @@ export const chatFeature = ({ keep = DEFAULT_CHAT_KEEP, maxChars = CHAT_MAX_CHAR
       const text = typeof payload === 'string' ? chatText(payload, maxChars) : undefined
       if (!text) return
       const said = party.nameOf(from)
-      lines.push({ seq, from, ...said !== undefined ? { name: said } : {}, text, at, self })
+      last = Math.max(seq, last + 1)
+      lines.push({ seq: last, from, ...said !== undefined ? { name: said } : {}, text, at, self })
       if (lines.length > keep) lines.splice(0, lines.length - keep)
       changed()
     })

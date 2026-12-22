@@ -2,11 +2,13 @@
 // opens it again as its owner, and its messages count from 1 again. The party goes on as it was. A restart of the rooms
 // service cuts everyone at once too, and then the room stays, but holds nobody's seat.
 import type { Party } from '../src'
+import type { Chat } from '../src/chat'
 import type { FakeRoomHub } from './helpers/fake-room'
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vite-plus/test'
 
 import { defineFeature } from '../src'
+import { chatFeature } from '../src/chat'
 import { createFakeRoomHub, member, partyOf, settle } from './helpers/fake-room'
 
 const seconds = (count: number) => vi.advanceTimersByTimeAsync(count * 1_000)
@@ -92,6 +94,24 @@ describe('everyone was away, and a guest is back first', () => {
     await later.join(hub.invite)
     await settle()
     expect(leaders([parties[0]!, parties[1]!, late, later])).toEqual(Array(4).fill('host'))
+  })
+
+  // apps count what is unread by the number of a line, and name its row by it
+  test('the lines of the chat are numbered on', async () => {
+    const hub = createFakeRoomHub()
+    const parties = await partyOf(hub, ['host', 'a'])
+    const [ours, theirs] = parties.map(party => party.use(chatFeature()).api) as [Chat, Chat]
+    await seconds(60)
+    for (const text of ['one', 'two']) ours.send(text)
+    await settle()
+    await sleep(hub, ['a', 'host'], 2)
+    for (const text of ['three', 'four']) theirs.send(text)
+    await settle()
+    for (const chat of [ours, theirs]) {
+      const lines = chat.lines()
+      expect(lines.map(({ text }) => text)).toEqual(['one', 'two', 'three', 'four'])
+      expect(lines.map(({ seq }) => seq)).toEqual(Array.from(new Set(lines.map(({ seq }) => seq))).sort((a, b) => a - b))
+    }
   })
 
   test('a newcomer who came before the host leaves with everyone else when the host never does', async () => {
