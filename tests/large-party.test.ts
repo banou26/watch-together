@@ -71,4 +71,9 @@ test('a hundred people time the leader, who answers five a second at most', { ti
   expect(framesOf(hub, 'pong').length - answered).toBeLessThanOrEqual(5 * 60 + 5)
   expect(Array.from(hub.tooFast)).toEqual([])
   expect(parties.slice(1).filter(party => !party.leaderClock())).toEqual([])
+
+  // all of them have to time a new one, and would ask it 500 times in two seconds
+  await parties[0]!.transferLeader('m1')
+  await seconds(5)
+  expect(Array.from(hub.tooFast)).toEqual([])
 })

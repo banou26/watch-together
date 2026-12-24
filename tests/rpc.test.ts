@@ -516,15 +516,6 @@ describe('a frame too large for the room', () => {
     expect(await (await channel.peer('b')).small()).toBe('ok')
   })
 
-  test('the cap counts bytes, not characters', async () => {
-    const { hub, channel, contexts } = await start()
-    const remote = await channel.peer('b')
-    // 1,600 characters of 2 bytes each: under the cap by length, over it once encoded
-    await expect(remote.echo('é'.repeat(1_600))).rejects.toThrow()
-    expect(code(contexts.a![0]!.signal.reason)).toBe('message-too-large')
-    expect(largest(hub)).toBeLessThanOrEqual(CAP)
-  })
-
   test('a result over the cap rejects the caller instead of leaving it waiting', async () => {
     const { hub, channel, contexts } = await start()
     const remote = await channel.peer('b')

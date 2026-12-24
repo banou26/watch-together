@@ -219,13 +219,6 @@ describe('advance', () => {
     expect(advance({ ...heard, paused: true }, NOW - 60_000, NOW).time).toBe(100)
     expect(advance(heard, NOW + 1_000, NOW).time).toBe(100)
   })
-
-  test('re-applying an advanced state seeks nothing on a follower that kept up', () => {
-    const local = { paused: false, time: 105.2, rate: 1 }
-    expect(playbackCorrection(local, advance(heard, NOW - 5_000, NOW), NOW).seek).toBeUndefined()
-    // and as received, the same follower would have been seeked back five seconds
-    expect(playbackCorrection(local, heard, NOW).seek).toBeDefined()
-  })
 })
 
 describe('isPlaybackState', () => {

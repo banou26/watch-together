@@ -255,10 +255,6 @@ export const createFakeRoomHub = ({ maxMessageBytes = 262_144, latencyMs = 0, te
       const connection = seats.get(id)
       if (connection) connection.self.permissions[permission] = true
     },
-    limit: (id: string, bytes: number) => {
-      const connection = seats.get(id)
-      if (connection) connection.self.maxMessageBytes = bytes
-    },
     /** Takes every later message that matches and delivers it to nobody. Returns the undo. */
     lose: (match: (entry: WireEntry) => boolean) => {
       drops.add(match)

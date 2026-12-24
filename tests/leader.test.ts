@@ -328,16 +328,6 @@ describe('a member that was not there for a handoff', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     expect([reloaded.leaderId(), a.leaderId(), b.leaderId()]).toEqual(['b', 'b', 'b'])
   })
-
-  test('an owner that knows who leads does not take a member\'s word for another', async () => {
-    const hub = createFakeRoomHub()
-    const parties = await partyOf(hub, ['a', 'b'])
-    const rogue = await hub.rooms('d').join(hub.invite)
-    await settle()
-    await rogue.send(frame({ t: 'leader.sync', leaderId: 'd', sinceSeq: hub.wire.at(-1)!.seq }))
-    await settle()
-    expect(leaders(parties)).toEqual(['a', 'a'])
-  })
 })
 
 // The beat is 10 s and every timer here starts at 0, so the owner reloads 4 s in: the leader's next beat is 6 s

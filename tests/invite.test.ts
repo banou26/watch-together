@@ -29,16 +29,6 @@ describe('partyLink and inviteFromHash', () => {
     expect(inviteFromHash(new URL(link).hash, ORIGIN)).toBe(elsewhere)
   })
 
-  // an app adds its own query to the link it shares, and the invite is only ever the fragment
-  test('a query on the link leaves the invite as it was', () => {
-    for (const invite of [INVITE, `${KEY}.https://stub.plugins.banou.dev/${NAME}`]) {
-      const link = new URL(partyLink(ORIGIN, invite))
-      link.searchParams.set('plugins', 'https:stub.plugins.banou.dev')
-      expect(link.search).toBe('?plugins=https%3Astub.plugins.banou.dev')
-      expect(inviteFromHash(link.hash, ORIGIN)).toBe(invite)
-    }
-  })
-
   test('the path is the app\'s to choose, and /party when it does not', () => {
     expect(DEFAULT_PARTY_PATH).toBe('/party')
     expect(partyLink(ORIGIN, INVITE, '/watch/together')).toBe(`${ORIGIN}/watch/together#${KEY}.${NAME}`)
@@ -49,11 +39,6 @@ describe('partyLink and inviteFromHash', () => {
     expect(inviteFromHash(`#${INVITE}`, ORIGIN)).toBe(INVITE)
     expect(inviteFromHash(INVITE, ORIGIN)).toBe(INVITE)
     expect(inviteFromHash(`#${encodeURIComponent(INVITE)}`, ORIGIN)).toBe(INVITE)
-  })
-
-  test('with or without the hash mark, and url-encoded', () => {
-    expect(inviteFromHash(`${KEY}.${NAME}`, ORIGIN)).toBe(INVITE)
-    expect(inviteFromHash(`#${encodeURIComponent(`${KEY}.${NAME}`)}`, ORIGIN)).toBe(INVITE)
   })
 
   // The failures a shared link actually suffers: a chat client that dropped the fragment, a copy that

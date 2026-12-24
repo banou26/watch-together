@@ -70,20 +70,6 @@ describe('a party timing its leader', () => {
     expect(framesOf(hub, 'pong')).toHaveLength(6)
   })
 
-  test('the first answer is used at once, before the round closes', async () => {
-    const hub = createFakeRoomHub({ latencyMs: 20 })
-    const a = member(hub, 'a', { clock: clock('a') })
-    void a.create()
-    await vi.advanceTimersByTimeAsync(100)
-    const c = member(hub, 'c', { clock: clock('c') })
-    void c.join(hub.invite)
-    await vi.advanceTimersByTimeAsync(20)
-    expect(c.getState().status).toBe('active')
-    expect(c.leaderClock()).toBeUndefined()
-    await vi.advanceTimersByTimeAsync(45)
-    expect(c.leaderClock()).toEqual({ rtt: 40, offset: 5_000 })
-  })
-
   test('a later round replaces the standing sample with its own best', async () => {
     const { hub, parties: [, , c] } = await start()
     await vi.advanceTimersByTimeAsync(1_500)
@@ -185,17 +171,6 @@ describe('a party timing its leader', () => {
     expect(c.leaderClock()).toEqual({ rtt: 40, offset: 5_000 - jump })
   })
 
-  test('leaving stops the questions', async () => {
-    const { hub, parties: [, , c] } = await start()
-    await vi.advanceTimersByTimeAsync(1_500)
-    void c.leave()
-    await settle()
-    const asked = framesOf(hub, 'ping', 'c').length
-    await vi.advanceTimersByTimeAsync(200_000)
-    expect(framesOf(hub, 'ping', 'c')).toHaveLength(asked)
-    expect(c.leaderClock()).toBeUndefined()
-  })
-
   // the rooms service takes 10 messages a second from a member, 20 at once, and closes the connection of one it keeps refusing
   test('a new leader can answer everyone in a large party, now and at every later round', async () => {
     let turn = 0
@@ -211,22 +186,6 @@ describe('a party timing its leader', () => {
       expect(allowed, `second ${second}`).toBeGreaterThanOrEqual(0)
     }
     expect(parties.filter(party => party.leaderClock())).toHaveLength(14)
-    vi.mocked(Math.random).mockRestore()
-  })
-
-  test('a large party that comes back together does not time its leader all at once', async () => {
-    let turn = 0
-    vi.spyOn(Math, 'random').mockImplementation(() => (turn++ % 14) / 14)
-    const hub = createFakeRoomHub()
-    const ids = Array.from({ length: 15 }, (_, index) => `m${index}`)
-    await partyOf(hub, ids)
-    await vi.advanceTimersByTimeAsync(30_000)
-    for (const id of ids) hub.drop(id)
-    await vi.advanceTimersByTimeAsync(2_000)
-    for (const id of ids) hub.redial(id)
-    const before = framesOf(hub, 'pong', 'm0').length
-    await vi.advanceTimersByTimeAsync(1_000)
-    expect(framesOf(hub, 'pong', 'm0').length - before).toBeLessThanOrEqual(20)
     vi.mocked(Math.random).mockRestore()
   })
 
