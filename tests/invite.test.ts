@@ -6,7 +6,7 @@ import { DEFAULT_PARTY_PATH, inviteFromHash, partyLink } from '../src/invite'
 
 const ORIGIN = 'https://anime.fkn.app'
 const KEY = 'Qm9yZWQtYnV0LWhhcHB5LWV2ZXJ5LWRheS1vay1va2F'
-const NAME = '1b4e28ba2fa111d2883f0016d3cc'
+const NAME = '1b4e28ba2fa111d2883f0016'
 // what `@fkn/lib` mints: the key, then the room id, which is `<scope>/<name>` with this app's origin as the scope
 const INVITE = `${KEY}.${ORIGIN}/${NAME}`
 
@@ -59,6 +59,14 @@ describe('partyLink and inviteFromHash', () => {
       `#${KEY}.%zz`,
     ]) {
       expect(inviteFromHash(hash, ORIGIN), hash).toBeUndefined()
+    }
+  })
+
+  // The key leads and is whole, so any rest of the name used to pass, and opened an empty room beside the real one.
+  test('a link that lost its end is nothing, however much is missing', () => {
+    for (const whole of [`${KEY}.${NAME}`, INVITE]) {
+      expect(inviteFromHash(whole, ORIGIN)).toBe(INVITE)
+      for (let left = 0; left < whole.length; left++) expect(inviteFromHash(whole.slice(0, left), ORIGIN), whole.slice(0, left)).toBeUndefined()
     }
   })
 

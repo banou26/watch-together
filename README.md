@@ -33,6 +33,8 @@ if (invite) await party.join(invite)
 await party.resume()
 ```
 
+`inviteFromHash` gives nothing for a broken link, also for one that lost its last characters on the way, which would open another, empty room. So it takes only names as `rooms.create()` makes them, 24 hexadecimal characters: an app that opens rooms under names of its own reads its links itself.
+
 A party holds no room until `create`, `join` or `resume`. Everything registered on it (listeners, features, RPC channels) stays from one party to the next.
 
 `resume` does nothing when this tab was in no party. A room whose members have all left opens again for whoever comes back, so a tab that resumes too late is alone in it. The party is still its owner's, and with `onOwnerLeave: 'end'` it ends after 30 seconds unless the owner is back too.

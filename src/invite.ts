@@ -2,8 +2,9 @@
 export const DEFAULT_PARTY_PATH = '/party'
 
 const KEY = '[A-Za-z0-9_-]{43}'
-// lowercase, no slash: the room name grammar `@fkn/lib` enforces, mirrored so a bad link is caught here
-const NAME = '[a-z0-9][a-z0-9._-]{0,63}'
+// `rooms.create()` names a room with 24 hexadecimal characters. Fewer are what is left of a link that lost its end, and
+// would open another, empty room. More are taken, since FKN goes on under the version that an app was built with.
+const NAME = '[0-9a-f]{24,64}'
 // the 43-character key leads and the room id, `<scope>/<name>`, runs to the end
 const INVITE = new RegExp(`^${KEY}\\.[\\x21-\\x7e]{1,256}\\/${NAME}$`)
 // the same invite with this origin's scope left out
@@ -28,7 +29,8 @@ export const partyLink = (origin: string, invite: string, path: string = DEFAULT
   `${origin}${path}#${withoutScope(origin, invite)}`
 
 /**
- * The invite out of a location fragment, or nothing for a link that is broken.
+ * The invite out of a location fragment, or nothing for a link that is broken, also for one that lost its end. It takes
+ * the rooms that `rooms.create()` opens, and none under a name that an app chose.
  *
  * Takes both shapes: `<key>.<scope>/<name>` as `@fkn/lib` mints it, and the `<key>.<name>` that
  * `partyLink` writes, which is scoped to the `origin` reading it.
