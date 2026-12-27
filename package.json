@@ -53,7 +53,7 @@
     }
   },
   "devDependencies": {
-    "@banou/social": "0.1.4",
+    "@banou/social": "0.1.5",
     "@fkn/lib": "^0.9.113",
     "@types/node": "^25.9.5",
     "typescript": "^7.0.2",
