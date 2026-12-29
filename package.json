@@ -42,7 +42,7 @@
     "test": "vp test run"
   },
   "dependencies": {
-    "osra": "^0.6.16"
+    "osra": "^0.6.19"
   },
   "peerDependencies": {
     "@fkn/lib": ">=0.9.82"
