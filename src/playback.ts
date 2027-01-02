@@ -267,11 +267,20 @@ export type LinkMediaOptions = {
   onClose?: () => void
   /** how often the player reports while it plays, `HEARTBEAT_MS` by default */
   heartbeatMs?: number
+  /**
+   * For the leader: a player that should play and has stood still for this long, as it loads, is reported as paused, so that
+   * the others wait with it. While it loads and the time is not up yet it reports nothing. The time of a player that plays has to
+   * move more often than this. 0, the default, is off.
+   */
+  holdMs?: number
   tuning?: Partial<PlaybackTuning>
 }
 
 // the player events a change of state rides on; the heartbeat covers drift between them
 const EVENTS = ['loadedmetadata', 'play', 'pause', 'seeked', 'ratechange', 'ended'] as const
+
+/** How often a player with `holdMs` is looked at. */
+const LOOK_MS = 250
 
 /**
  * A media as a link: it reports on every event a person can cause and every `heartbeatMs` while playing,
@@ -286,13 +295,33 @@ export const linkMedia = (media: LinkableMedia, options: LinkMediaOptions = {}):
     rate = media.playbackRate || rate
     return { paused: media.paused, time: media.currentTime, rate, at: Date.now() }
   }
+  const { holdMs = 0 } = options
+  const loaded = () => !media.seeking && (media.readyState ?? 4) > (media.paused ? 1 : 2)
+  // Whether it has stood still for `holdMs`. Only its time tells: on January 2, 2027 Firefox 153 in the middle of a plain file, and WebKit
+  // 26.5 at the start of one and in a seek with shaka, stood for seconds with a `readyState` of 3 or 4 and without `waiting`.
+  let place = media.currentTime
+  let since = Date.now()
+  const stands = () => {
+    if (media.readyState === 0 || media.currentTime !== place || (media.paused && loaded())) since = Date.now()
+    place = media.currentTime
+    return holdMs > 0 && Date.now() - since >= holdMs
+  }
+  // whether it was last told as standing, and whether a report waits until it is loaded
+  let stood = false
+  let due = false
   const report = () => {
+    const held = stands()
     if (media.readyState === 0) return
+    due = holdMs > 0 && !held && !loaded()
+    if (due) return
+    stood = held
     const state = read()
+    if (held) state.paused = true
     for (const listener of Array.from(listeners)) listener(state)
   }
   for (const event of EVENTS) media.addEventListener(event, report)
   const heartbeat = setInterval(() => { if (!media.paused && media.playbackRate !== 0) report() }, options.heartbeatMs ?? HEARTBEAT_MS)
+  const looking = holdMs > 0 ? setInterval(() => { if (due || stands() !== stood) report() }, LOOK_MS) : undefined
   const start = () => {
     if (typeof media.autoplay === 'function') return void media.autoplay().catch(() => {})
     media.play().catch((error: unknown) => {
@@ -341,6 +370,7 @@ export const linkMedia = (media: LinkableMedia, options: LinkMediaOptions = {}):
     dispose: () => {
       for (const event of EVENTS) media.removeEventListener(event, report)
       clearInterval(heartbeat)
+      clearInterval(looking)
       clearTimeout(caughtUp)
       endCatchUp()
       listeners.clear()

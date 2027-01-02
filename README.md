@@ -135,13 +135,15 @@ const playback = (link: PlaybackLink) =>
     return { catchUp: () => follow(true) }
   })
 
-const link = linkMedia(document.querySelector('video')!)
+const link = linkMedia(document.querySelector('video')!, { holdMs: 1_000 })
 const playing = party.use(playback(link))
 
 // when the video goes away
 playing.dispose()
 link.dispose()
 ```
+
+With `holdMs`, a leader's video that has stood still to load for that long, here a second, is reported as paused, so the others wait with it and go on when it does.
 
 A link can be made before the video is loaded: it says and moves nothing until then. When the browser refuses to start a follower's video with sound, it starts muted.
 

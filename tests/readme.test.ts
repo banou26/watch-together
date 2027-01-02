@@ -1,5 +1,5 @@
 // Apps copy the guide's playback feature as it stands, so the tests run it out of the guide.
-import type { Feature, LinkableMedia, PlaybackLink } from '../src'
+import type { Feature, LinkableMedia, LinkMediaOptions, PlaybackLink } from '../src'
 
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
@@ -36,12 +36,12 @@ beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { vi.useRealTimers() })
 
 describe('the playback feature in the guide', () => {
-  const start = async () => {
+  const start = async (options?: LinkMediaOptions) => {
     const hub = createFakeRoomHub()
     const tab = (id: string) => {
       const media = player()
       const party = member(hub, id)
-      party.use(playback(library.linkMedia(media)))
+      party.use(playback(library.linkMedia(media, options)))
       return { media, party }
     }
     const [host, guest] = [tab('host'), tab('guest')]
@@ -105,5 +105,25 @@ describe('the playback feature in the guide', () => {
     await back.party.join(hub.invite)
     await seconds(1)
     expect(back.media).toMatchObject({ currentTime: 300, paused: true })
+  })
+
+  test('a guest waits with a host whose video loads, and they go on together', async () => {
+    const { host, guest } = await start({ holdMs: 1_000 })
+    const plays = async (count: number) => {
+      for (let tick = 0; tick < count * 20; tick++) {
+        for (const { media } of [host, guest]) if (!media.paused && media.readyState > 2) media.currentTime += media.playbackRate / 20
+        await vi.advanceTimersByTimeAsync(50)
+      }
+    }
+    await host.media.play()
+    await plays(5)
+    expect(guest.media.paused).toBe(false)
+    host.media.readyState = 2
+    await plays(10)
+    expect(guest.media).toMatchObject({ paused: true, currentTime: host.media.currentTime })
+    host.media.readyState = 4
+    await plays(5)
+    expect(guest.media.paused).toBe(false)
+    expect(Math.abs(guest.media.currentTime - host.media.currentTime)).toBeLessThan(0.5)
   })
 })

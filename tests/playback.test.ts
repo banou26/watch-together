@@ -651,6 +651,191 @@ describe('linkMedia', () => {
     link.dispose()
   })
 
+  describe('holdMs', () => {
+    /** A video that leads, and what it told since the last look: where it was, and whether as paused. */
+    const leading = async (state: Partial<typeof media> & { readyState?: number }, holdMs = 1_000) => {
+      vi.useFakeTimers()
+      const video = Object.assign(media, { readyState: 4, paused: false }, state)
+      const link = linkMedia(video, { holdMs })
+      const heard = vi.fn()
+      link.onReport(heard)
+      await vi.advanceTimersByTimeAsync(0)
+      return {
+        video,
+        link,
+        told: () => heard.mock.calls.splice(0).map(([{ time, paused }]) => [Math.round(time), paused ? 'paused' : 'playing']),
+        speeds: () => heard.mock.calls.map(([{ rate }]) => rate),
+        now: (changes: Partial<typeof video>, ...events: string[]) => {
+          Object.assign(video, changes)
+          for (const event of events) video.dispatchEvent(new Event(event))
+        },
+        /** the video goes on for so many seconds */
+        plays: async (seconds: number) => {
+          for (let tick = 0; tick < seconds * 20; tick++) {
+            video.currentTime += video.playbackRate / 20
+            await vi.advanceTimersByTimeAsync(50)
+          }
+        },
+        stands: (seconds: number) => vi.advanceTimersByTimeAsync(seconds * 1_000),
+      }
+    }
+
+    // each as measured with a real video whose data stopped for 4 s
+    const ways = {
+      'every engine with shaka, and Chromium with a plain file': [{ readyState: 2 }, { readyState: 3 }, 4],
+      'Firefox with a plain file, which does not say `waiting`': [{}, {}, 4],
+      'a player that has no readyState': [{ readyState: undefined }, {}, 4],
+      // it says by itself that it stands, and its heartbeat is silent
+      'an engine that holds the speed at 0': [{ playbackRate: 0 }, { playbackRate: 1.5 }, 0],
+    } as const
+    test.for(Object.entries(ways))('a video that runs dry is told as paused after a while, and again once it goes on: %s', async ([, [dry, on, beats]]) => {
+      const { told, speeds, now, plays, stands } = await leading({ currentTime: 27, playbackRate: 1.5 })
+      await plays(2)
+      expect(told()).toEqual([[27, 'playing']])
+      now(dry, 'waiting')
+      await stands(0.9)
+      expect(told()).toEqual([])
+      await stands(0.4)
+      expect(speeds()).toEqual([1.5])
+      expect(told()).toEqual([[30, 'paused']])
+      await stands(20)
+      // the heartbeat, for whoever missed it
+      expect(told()).toEqual(Array.from({ length: beats }, () => [30, 'paused']))
+      now(on, 'playing')
+      await plays(0.3)
+      expect(told()).toEqual([[30, 'playing']])
+      await plays(6)
+      expect(told().map(([, as]) => as)).toEqual(['playing'])
+    })
+
+    test('waits as long as it was told to, and with 0 not at all', async () => {
+      const patient = await leading({ currentTime: 30 }, 3_000)
+      patient.told()
+      await patient.stands(2.9)
+      expect(patient.told()).toEqual([])
+      await patient.stands(0.4)
+      expect(patient.told()).toEqual([[30, 'paused']])
+      patient.link.dispose()
+      media = fakeMedia()
+      const { told, now, stands } = await leading({ currentTime: 30 }, 0)
+      now({ readyState: 2 }, 'waiting')
+      await stands(12)
+      expect(told()).toEqual([[30, 'playing'], [30, 'playing'], [30, 'playing']])
+    })
+
+    // a tab in the background looks once a second, so a hiccup of 0.1 s can fall on a look
+    test('a video whose time moves plays, whatever its readyState says', async () => {
+      const { told, now, plays } = await leading({ currentTime: 30 })
+      told()
+      now({ readyState: 2 })
+      await plays(4)
+      expect(told()).toEqual([])
+      now({ readyState: 4 })
+      await plays(4)
+      expect(told().map(([, as]) => as)).toEqual(['playing'])
+    })
+
+    test('says nothing of a short stall', async () => {
+      const { told, now, plays, stands } = await leading({ currentTime: 30 })
+      await plays(0.5)
+      told()
+      now({ readyState: 2 }, 'waiting')
+      await stands(0.9)
+      now({ readyState: 4 }, 'playing')
+      await plays(1)
+      expect(told()).toEqual([])
+    })
+
+    test('a jump to where nothing is loaded takes the others along after a while, and they go on together', async () => {
+      // WebKit keeps a readyState of 4 meanwhile
+      for (const readyState of [1, 4]) {
+        media = fakeMedia()
+        const { told, now, plays, stands, link } = await leading({ currentTime: 30 })
+        await plays(0.5)
+        told()
+        now({ currentTime: 90, readyState, seeking: true }, 'seeking')
+        await stands(0.9)
+        expect(told()).toEqual([])
+        await stands(0.6)
+        expect(told()).toEqual([[90, 'paused']])
+        // and from there to another place, which is no going on
+        now({ currentTime: 200 }, 'seeking')
+        await stands(1.4)
+        expect(told()).toEqual([[200, 'paused']])
+        now({ readyState: 4, seeking: false }, 'seeked')
+        told()
+        await plays(0.3)
+        expect(told()).toEqual([[200, 'playing']])
+        link.dispose()
+      }
+    })
+
+    test('a video that is loaded anew is told where it ends up, never the 0 it begins at', async () => {
+      // the last one stood already, and its length is known at once
+      for (const [paused, stood, gone] of [[false, 0, 3], [true, 0, 3], [false, 2, 0.01]] as const) {
+        media = fakeMedia()
+        const { told, now, stands, plays, link } = await leading({ currentTime: 44, paused })
+        expect(told()).toEqual([[44, paused ? 'paused' : 'playing']])
+        await stands(stood)
+        told()
+        now({ readyState: 0, currentTime: 0 }, 'emptied')
+        await stands(gone)
+        now({ readyState: 1 }, 'loadedmetadata')
+        await stands(0.5)
+        now({ currentTime: 44 }, 'seeking')
+        expect(told()).toEqual([])
+        now({ readyState: 4 }, 'seeked')
+        await (paused ? stands(0.3) : plays(0.3))
+        expect(told()).toEqual([[44, paused ? 'paused' : 'playing']])
+        link.dispose()
+      }
+    })
+
+    // `preload="metadata"`, and every phone until its person presses play
+    test('a paused video of which only the length is known is told after a while, and play once it plays', async () => {
+      const { told, now, stands, plays } = await leading({ paused: true, readyState: 1, currentTime: 12 })
+      expect(told()).toEqual([])
+      await stands(1.3)
+      expect(told()).toEqual([[12, 'paused']])
+      now({ paused: false }, 'play')
+      await stands(0.5)
+      now({ readyState: 4 }, 'playing')
+      await plays(0.3)
+      expect(told().at(-1)).toEqual([12, 'playing'])
+    })
+
+    test('a video that is there before the time is up is told as soon as it is', async () => {
+      for (const paused of [false, true]) {
+        media = fakeMedia()
+        const { told, now, stands, link } = await leading({ paused, readyState: 0 })
+        await stands(3)
+        now({ readyState: 1, currentTime: 44 }, 'loadedmetadata')
+        await stands(0.5)
+        expect(told()).toEqual([])
+        now({ readyState: 4 }, 'canplay')
+        await stands(0.25)
+        expect(told()).toEqual([[44, paused ? 'paused' : 'playing']])
+        link.dispose()
+      }
+    })
+
+    test('a pause and the end are told at once, and after dispose nothing', async () => {
+      const { told, now, stands, plays, link } = await leading({ currentTime: 12 })
+      await plays(1)
+      told()
+      // at the end there is nothing ahead
+      now({ paused: true, ended: true, readyState: 2 }, 'pause')
+      expect(told()).toEqual([[13, 'paused']])
+      await stands(20)
+      expect(told()).toEqual([])
+      now({ paused: false, readyState: 2 }, 'play')
+      link.dispose()
+      await stands(20)
+      expect(told()).toEqual([])
+      expect(vi.getTimerCount()).toBe(0)
+    })
+  })
+
   test('tuning reaches apply and follow', () => {
     const link = linkMedia(Object.assign(media, { paused: false, currentTime: 99 }), { tuning: { seekToleranceS: 2 } })
     link.apply({ paused: false, time: 100, rate: 1, at: Date.now() })
